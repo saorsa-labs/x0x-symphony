@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stays the same, and standard input is no longer passed on in that case.
 - An attempt fails when its runner cannot stop the session properly.
 
+### Fixed
+
+- An error from a runner no longer ends `x0x-symphonyd`. The attempt fails, its
+  reason is saved in `stderr.log` in the proof folder, and the issue is blocked
+  once its retries are used up.
+
 ## [v0.2.0] — 2026-07-16
 
 Tracker Integrity v2 (#10, PR #11): replicated tracker state is now
