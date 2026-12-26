@@ -177,6 +177,7 @@ write_workflow() {
 tracker:
   kind: x0x_crdt
   list_id: $LIST_ID
+  public: true
   active_states:
     - partition_stress_never_dispatch
   terminal_states:

@@ -113,6 +113,7 @@ Create `WORKFLOW.demo.md` in the repository root:
 tracker:
   kind: x0x_crdt
   list_id: x0x-symphony-demo
+  public: true                  # or `group:`, see "Who can read a project"
 
 signing:
   policy: required
@@ -325,13 +326,51 @@ non-zero on any missing/invalid key, printing one clear error per problem:
 
 | Block | Required keys |
 |-------|---------------|
-| `tracker` | `kind` (`x0x_crdt`; aliases `crdt`, `x0x`), `list_id`; optional `group` for x0xd named/MLS scoping |
+| `tracker` | `kind` (`x0x_crdt`; aliases `crdt`, `x0x`), `list_id`; and `group` (a private x0x group) or `public: true`, see [Who can read a project](#who-can-read-a-project) |
 | `polling` | `interval_ms` (≥ 1) |
 | `workspace` | `root` (`~` expanded); optional `project`, see [Starting from a project](#starting-from-a-project) |
 | `hooks` | `timeout_ms`; `after_create`, `before_run`, `after_run`, and `before_remove` are optional scripts (absent or empty = disabled) |
 | `agent` | `max_concurrent_agents`, `max_concurrent_agents_by_state`, `max_turns`, `max_retry_backoff_ms` |
 | `retention` | Optional proof reaper settings: `proofs_days` (default 30, ≥ 1) and `reap_interval_secs` (default 3600, ≥ 60) |
 | `runner` | `kind` (`shell`); the `runner:` block is then resolved by `RunnerSpec::from_workflow_config` (so `runner.preset` and optional `runner.sandbox` are accepted) |
+
+### Who can read a project
+
+x0x shares task lists and their records with other computers. Every workflow
+says who may read them:
+
+- **`tracker.group`** names a private x0x group, by its name, id or invite. Only
+  its members can read the project: titles, claims, summaries, changed file
+  names, check results and approvals. x0xd encrypts them with the group's key.
+- **`tracker.public: true`** allows anyone on the network to read the project.
+  Without a group, nothing is encrypted.
+
+The daemon refuses to start with neither, or if the group is not private. If an
+admin makes the group public later, it stops reading and writing. After a join by
+invite, it waits up to a minute for the group's keys. Then replace the invite in
+`tracker.group` with the group's id (`GET /groups` lists it): an invite expires,
+after 7 days by default, and the daemon cannot start with an expired one.
+
+Make a private group with `POST /groups` and `"preset": "private_secure"`, or
+with the `x0x` program, and invite people with `POST /groups/:id/invite`.
+Someone who leaves or is removed keeps what they already read.
+
+Worth knowing:
+
+- A private group needs x0xd 0.46 or later for every member. Older versions do
+  not encrypt task lists, and the daemon refuses them.
+- Any member can change or delete the shared records. Keep
+  `signing.policy: required`, so that a forged record is not believed.
+- Worker cards are public. They say which agent it is, what it can run, how busy
+  it is and its platform, but nothing about a project. Turn them off with
+  `workers.publish_enabled: false`.
+- Earlier versions kept a group's claims, handoffs and approvals in a store that
+  was not encrypted. That store is no longer used, and nothing is moved from it:
+  work that was claimed or waiting for approval has to be started again. The
+  daemon reports such a store when it starts. What was in it may have been read
+  and cannot be taken back.
+- `symphony2:` lists are not encrypted yet, so they need `tracker.public: true`
+  and cannot have a group.
 
 ### Starting from a project
 
@@ -370,6 +409,7 @@ Minimal x0x CRDT tracker/signing configuration:
 tracker:
   kind: x0x_crdt
   list_id: x0x-symphony          # x0xd TaskList id/topic
+  public: true                  # or `group:`, see "Who can read a project"
   # group: private-project      # optional x0xd group id, name, or invite
 
 signing:
@@ -657,8 +697,9 @@ The daemon uses `x0x-symphony-tracker-x0x-crdt` directly. It maps the
 configured `tracker.list_id` to x0xd `/task-lists/<list-id>/tasks` and stores
 Symphony-only claim/handoff metadata in `/stores/symphony-<list-id>`. When
 `tracker.group` is configured, the adapter resolves or joins the named/MLS
-group through x0xd and scopes the task-list id to
-`x0x.group.<group-id>.symphony.<list-id>`.
+group through x0xd, scopes the task-list id to
+`x0x.group.<group-id>.symphony.<list-id>`, and keeps the metadata in the group's
+own encrypted store (`POST /groups/<group-id>/stores`).
 
 Operational implications:
 

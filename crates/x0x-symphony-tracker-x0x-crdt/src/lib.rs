@@ -25,11 +25,13 @@
 //! - When configured with `tracker.group`, the adapter first resolves the value
 //!   against x0xd's named-group table, or joins via `POST /groups/join` when the
 //!   value is an invite link/token. The x0xd `TaskList` topic is then scoped to
-//!   `x0x.group.<group_id>.symphony.<list-id>` and the metadata `KvStore` remains
-//!   the deterministic `symphony-<scoped-list-id>` sidecar. Symphony performs no
-//!   MLS cryptography; x0xd remains responsible for group membership and any
-//!   encrypted task-list enforcement. If x0xd hides or forbids the scoped list,
-//!   `fetch_candidates` observes zero visible tasks.
+//!   `x0x.group.<group_id>.symphony.<list-id>`, and the metadata lives in the
+//!   group's own store named `symphony-<list-id>`. x0xd encrypts both with the
+//!   group's key; Symphony performs no MLS cryptography. A group that is not
+//!   encrypted is refused unless [`X0xCrdtTrackerBuilder::public`] allows it,
+//!   also when its policy changes later. If x0xd hides or forbids the scoped
+//!   list, `fetch_candidates` observes zero visible tasks.
+//! - Without a group, x0xd shares the list and its metadata unencrypted.
 //!
 //! This is the M3 runtime tracker used by `x0x-symphonyd`.
 
@@ -43,6 +45,7 @@ pub mod v2;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -50,7 +53,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chrono::{SecondsFormat, Utc};
 use reqwest::StatusCode;
 use thiserror::Error;
-use tracing::{info, warn};
+use tokio::time::Instant;
+use tracing::{error, info, warn};
 use x0x_symphony_core::{
     sha256_hex, shard, AgentId, ApprovalConsumed, ApprovalEvent, ApprovalState, Claim, Handoff,
     Issue, IssueDraft, IssueId, IssueState, PollContext, ReleaseReason, ReleaseReasonCode,
@@ -116,6 +120,27 @@ pub enum TrackerError {
         reason: String,
     },
 
+    /// The configured group exists, but x0xd cannot use it yet.
+    #[error("tracker.group {group} is not ready yet: {state}")]
+    GroupNotReady {
+        /// Group name, id, or invite configured by the operator.
+        group: String,
+        /// What x0xd says about our membership.
+        state: String,
+    },
+
+    /// People outside the configured group could read what is in it.
+    #[error(
+        "tracker.group {group} is not private ({found}); use a private group, or set \
+         `tracker.public: true` if anyone may read this project"
+    )]
+    GroupNotPrivate {
+        /// Group name, id, or invite configured by the operator.
+        group: String,
+        /// What x0xd said instead.
+        found: String,
+    },
+
     /// The claim supplied to a transition is incomplete or stale.
     #[error("invalid claim: {reason}")]
     InvalidClaim {
@@ -173,7 +198,9 @@ impl TrackerError {
         match self {
             Self::Client(source) => source.is_unavailable(),
             Self::Core(source) => source.is_unavailable(),
-            Self::SigningUnavailable(_) | Self::VerifyTransport { .. } => true,
+            Self::SigningUnavailable(_)
+            | Self::VerifyTransport { .. }
+            | Self::GroupNotReady { .. } => true,
             _ => false,
         }
     }
@@ -201,6 +228,21 @@ struct ResourceScope {
     group_scoped: bool,
 }
 
+/// A group's own store, and when the group was last seen to be private enough.
+struct GroupStore {
+    id: String,
+    checked: Instant,
+}
+
+/// How long a look at the group's policy counts. Its admins can change it.
+const GROUP_CHECK_LASTS: Duration = Duration::from_secs(1);
+/// How long x0xd may take to answer about the group.
+const GROUP_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// What x0xd says about our membership until a join is complete.
+const JOINING: [&str; 3] = ["awaiting_keys", "pending", "pending_authority_commit"];
+/// How long to wait at the start for a group that is still being joined.
+const JOIN_WAIT: Duration = Duration::from_mins(1);
+
 impl ResourceScope {
     fn unscoped(list_id: &str) -> Self {
         Self {
@@ -210,19 +252,13 @@ impl ResourceScope {
         }
     }
 
-    fn grouped(base_list_id: &str, group_id: &str) -> Self {
-        let list_id = group_scoped_list_id(group_id, base_list_id);
+    fn grouped(base_list_id: &str, group_id: &str, store_id: &str) -> Self {
         Self {
-            store_id: store_id_for_list(&list_id),
-            list_id,
+            list_id: group_scoped_list_id(group_id, base_list_id),
+            store_id: store_id.to_owned(),
             group_scoped: true,
         }
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct ResolvedGroup {
-    group_id: String,
 }
 
 #[derive(Clone)]
@@ -331,6 +367,7 @@ pub struct X0xCrdtTrackerBuilder {
     client: Option<Arc<dyn X0xdApi>>,
     signing: SigningRuntime,
     group: Option<String>,
+    public: bool,
     worker_view: Option<Arc<dyn WorkerViewProvider>>,
     replication_factor: usize,
     v2_store_policy: v2::StorePolicyMode,
@@ -349,6 +386,7 @@ impl X0xCrdtTrackerBuilder {
             client: None,
             signing: SigningRuntime::disabled(),
             group: None,
+            public: false,
             worker_view: None,
             replication_factor: shard::DEFAULT_REPLICATION_FACTOR,
             v2_store_policy: v2::StorePolicyMode::default(),
@@ -396,6 +434,13 @@ impl X0xCrdtTrackerBuilder {
     pub fn group(mut self, group: impl Into<String>) -> Self {
         let group = group.into();
         self.group = (!group.trim().is_empty()).then_some(group);
+        self
+    }
+
+    /// Allow a group whose content people outside it can read.
+    #[must_use]
+    pub const fn public(mut self, public: bool) -> Self {
+        self.public = public;
         self
     }
 
@@ -459,6 +504,12 @@ impl X0xCrdtTrackerBuilder {
         // A v2-prefixed reference that does not parse is REFUSED (never a v1
         // fallback — design r2 Q5).
         let v2_engine = if v2::V2ListRef::is_v2_namespace(&self.list_id) {
+            if self.group.is_some() {
+                return Err(TrackerError::Core(SymphonyError::validation(
+                    "tracker.group",
+                    "is not supported for `symphony2:` lists; their stores are not encrypted",
+                )));
+            }
             let list_ref = v2::V2ListRef::parse(&self.list_id)
                 .map_err(|e| TrackerError::Core(SymphonyError::validation("tracker.list_id", e)))?;
             let signing_client = self.signing.client.clone().ok_or_else(|| {
@@ -490,6 +541,7 @@ impl X0xCrdtTrackerBuilder {
             self.group,
             IssueCreationRuntime::new(self.worker_view, self.replication_factor),
         );
+        tracker.public = self.public;
         tracker.v2 = v2_engine;
         Ok(tracker)
     }
@@ -520,8 +572,10 @@ pub struct X0xCrdtTracker {
     client: Arc<dyn X0xdApi>,
     signing: SigningRuntime,
     group: Option<String>,
+    public: bool,
     creation: IssueCreationRuntime,
-    resolved_scope: Arc<tokio::sync::Mutex<Option<ResourceScope>>>,
+    group_id: Arc<tokio::sync::OnceCell<String>>,
+    group_store: Arc<tokio::sync::Mutex<Option<GroupStore>>>,
     verify_cache: Arc<Mutex<HashMap<VerifyCacheKey, VerifyOutcome>>>,
     /// Tracker-integrity v2 engine, present when `list_id` addresses the
     /// `symphony2:` namespace. All trait calls delegate to it (spec §2.6);
@@ -629,8 +683,10 @@ impl X0xCrdtTracker {
             client,
             signing,
             group,
+            public: false,
             creation,
-            resolved_scope: Arc::new(tokio::sync::Mutex::new(None)),
+            group_id: Arc::default(),
+            group_store: Arc::default(),
             verify_cache: Arc::new(Mutex::new(HashMap::new())),
             v2: None,
         }
@@ -640,44 +696,108 @@ impl X0xCrdtTracker {
         let Some(group) = self.group.as_deref() else {
             return Ok(ResourceScope::unscoped(&self.list_id));
         };
-        if let Some(scope) = self.resolved_scope.lock().await.clone() {
-            return Ok(scope);
-        }
-        let resolved = self.resolve_or_join_group(group).await?;
-        let scope = ResourceScope::grouped(&self.list_id, &resolved.group_id);
-        let mut cached = self.resolved_scope.lock().await;
-        if cached.is_none() {
-            *cached = Some(scope);
-        }
-        cached.clone().ok_or_else(|| TrackerError::GroupResolution {
-            group: group.to_owned(),
-            reason: "resolved scope cache was unexpectedly empty".to_owned(),
-        })
+        let group_id = self
+            .group_id
+            .get_or_try_init(|| self.resolve_or_join_group(group))
+            .await?;
+        let mut cached = self.group_store.lock().await;
+        let known = match cached.as_ref() {
+            Some(store) if store.checked.elapsed() < GROUP_CHECK_LASTS => {
+                return Ok(ResourceScope::grouped(&self.list_id, group_id, &store.id));
+            }
+            store => store.map(|store| store.id.clone()),
+        };
+        let checked = Instant::now();
+        let check = async {
+            self.check_group(group, group_id).await?;
+            match known {
+                Some(id) => Ok(id),
+                None => self.open_group_store(group, group_id).await,
+            }
+        };
+        let id = tokio::time::timeout(GROUP_CHECK_TIMEOUT, check)
+            .await
+            .map_err(|_| TrackerError::GroupNotReady {
+                group: group.to_owned(),
+                state: "x0xd did not answer in time".to_owned(),
+            })??;
+        let scope = ResourceScope::grouped(&self.list_id, group_id, &id);
+        *cached = Some(GroupStore { id, checked });
+        Ok(scope)
     }
 
-    async fn resolve_or_join_group(&self, group: &str) -> Result<ResolvedGroup> {
+    async fn resolve_or_join_group(&self, group: &str) -> Result<String> {
         let groups = self.client.list_named_groups().await?;
         if let Some(entry) = groups
-            .iter()
+            .into_iter()
             .find(|entry| entry.group_id == group || entry.name == group)
         {
-            let details = self.client.get_named_group(&entry.group_id).await?;
-            return Ok(ResolvedGroup {
-                group_id: details.group_id,
-            });
+            return Ok(entry.group_id);
         }
         if looks_like_group_invite(group) {
             let joined = self
                 .client
                 .join_group(group, Some(self.agent_id.as_str()))
                 .await?;
-            return Ok(ResolvedGroup {
-                group_id: joined.group_id,
-            });
+            warn!(
+                group_id = %joined.group_id,
+                "joined the tracker's group; put this id in `tracker.group`, because the \
+                 invite expires"
+            );
+            return Ok(joined.group_id);
         }
         Err(TrackerError::GroupResolution {
             group: group.to_owned(),
             reason: "not found in x0xd /groups and not an invite link/token".to_owned(),
+        })
+    }
+
+    /// Make sure that only members can read what is in the group.
+    async fn check_group(&self, group: &str, group_id: &str) -> Result<()> {
+        let details = self.client.get_named_group(group_id).await?;
+        if let Some(state) = details.membership_state {
+            if JOINING.contains(&state.as_str()) {
+                return Err(TrackerError::GroupNotReady {
+                    group: group.to_owned(),
+                    state,
+                });
+            }
+            if state != "active" && !self.public {
+                return Err(TrackerError::GroupResolution {
+                    group: group.to_owned(),
+                    reason: format!("this agent is not an active member ({state})"),
+                });
+            }
+        }
+        let confidentiality = details.policy.and_then(|policy| policy.confidentiality);
+        self.require_private(group, confidentiality, "mls_encrypted")?;
+        // An older x0xd says the same, but encrypts only the group's stores.
+        if !self.public {
+            let version = self.client.version().await?;
+            if !encrypts_task_lists(&version) {
+                return Err(TrackerError::GroupNotPrivate {
+                    group: group.to_owned(),
+                    found: format!("x0xd {version} does not encrypt task lists, 0.46 does"),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    async fn open_group_store(&self, group: &str, group_id: &str) -> Result<String> {
+        let name = store_id_for_list(&self.list_id);
+        let store = self.client.open_group_store(group_id, &name).await?;
+        self.require_private(group, store.policy, "encrypted")?;
+        Ok(store.id)
+    }
+
+    fn require_private(&self, group: &str, found: Option<String>, private: &str) -> Result<()> {
+        if self.public || found.as_deref() == Some(private) {
+            return Ok(());
+        }
+        Err(TrackerError::GroupNotPrivate {
+            group: group.to_owned(),
+            found: found.unwrap_or_else(|| "x0xd does not say".to_owned()),
         })
     }
 
@@ -863,8 +983,8 @@ impl X0xCrdtTracker {
     /// Ensure the configured `TaskList` and companion `KvStore` exist in x0xd.
     ///
     /// Creates both surfaces if missing. Idempotent: surfaces that already
-    /// exist are left untouched. Respects group-scoped list and store ids
-    /// when a group is configured.
+    /// exist are left untouched. With a group, both belong to the group, and
+    /// this waits a while for a join that is not complete.
     ///
     /// # Errors
     ///
@@ -873,7 +993,16 @@ impl X0xCrdtTracker {
         if let Some(v2) = &self.v2 {
             return v2.ensure_surfaces().await.map_err(TrackerError::Core);
         }
-        let scope = self.resource_scope().await?;
+        let deadline = Instant::now() + JOIN_WAIT;
+        let scope = loop {
+            match self.resource_scope().await {
+                Err(TrackerError::GroupNotReady { group, state }) if Instant::now() < deadline => {
+                    info!(group, state, "waiting until the tracker's group is joined");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                other => break other?,
+            }
+        };
         let task_lists = self.client.list_task_lists().await?;
         if !task_lists.iter().any(|entry| entry.id == scope.list_id) {
             info!(
@@ -886,7 +1015,17 @@ impl X0xCrdtTracker {
                 .await?;
         }
         let stores = self.client.list_kv_stores().await?;
-        if !stores.iter().any(|entry| entry.id == scope.store_id) {
+        if scope.group_scoped {
+            let old = store_id_for_list(&scope.list_id);
+            if stores.iter().any(|entry| entry.id == old) {
+                error!(
+                    store_id = %old,
+                    "an earlier version kept claims, handoffs and approvals for this group in \
+                     a store that is not encrypted; people outside the group could read it. It \
+                     is no longer used, and what was in it was not moved"
+                );
+            }
+        } else if !stores.iter().any(|entry| entry.id == scope.store_id) {
             info!(
                 store_id = %scope.store_id,
                 "creating missing x0xd KvStore sidecar for symphony tracker"
@@ -1601,6 +1740,12 @@ fn group_scoped_list_id(group_id: &str, list_id: &str) -> String {
     format!("x0x.group.{group_id}.symphony.{list_id}")
 }
 
+fn encrypts_task_lists(x0xd_version: &str) -> bool {
+    let mut parts = x0xd_version.split('.').map(|part| part.parse().ok());
+    let version = (parts.next().flatten(), parts.next().flatten());
+    matches!(version, (Some(major), Some(minor)) if (major, minor) >= (0_u64, 46_u64))
+}
+
 fn looks_like_group_invite(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.starts_with("x0x://invite/")
@@ -1727,8 +1872,8 @@ mod tests {
     use super::*;
     use crate::{
         client::{
-            EventStream, JoinedGroup, KvKeyEntry, KvValue, NamedGroupDetails, NamedGroupEntry,
-            NamedGroupMember, TaskEntry, TaskListEntry, X0xdEvent,
+            EventStream, GroupPolicy, JoinedGroup, KvKeyEntry, KvValue, NamedGroupDetails,
+            NamedGroupEntry, StoreCreateOutcome, TaskEntry, TaskListEntry, X0xdEvent,
         },
         mapping::{decode_claim_blob, decode_handoff_blob, decode_shard_blob, SHARD_BLOB_KIND},
     };
@@ -1752,6 +1897,11 @@ mod tests {
         actions: Vec<(String, String, TaskAction)>,
         puts: Vec<(String, String, Vec<u8>)>,
         groups: Vec<NamedGroupDetails>,
+        /// What x0xd says about a group's store; `encrypted` for a private one.
+        group_store_policy: &'static str,
+        version: &'static str,
+        /// A group that x0xd takes questions about and never answers.
+        stuck_group: Option<&'static str>,
         joins: Vec<String>,
         list_task_calls: Vec<String>,
         hidden_list_ids: Vec<String>,
@@ -1771,22 +1921,35 @@ mod tests {
         away_at_next_claim: bool,
     }
 
+    fn group_details(group_id: &str, name: &str) -> NamedGroupDetails {
+        NamedGroupDetails {
+            group_id: group_id.to_owned(),
+            name: name.to_owned(),
+            membership_state: Some("active".to_owned()),
+            policy: Some(GroupPolicy {
+                confidentiality: Some("mls_encrypted".to_owned()),
+            }),
+            members: Vec::new(),
+        }
+    }
+
     impl MockApi {
         async fn with_tasks(tasks: Vec<TaskEntry>) -> Arc<Self> {
             let api = Arc::new(Self::default());
-            api.state.lock().await.tasks = tasks;
+            let mut state = api.state.lock().await;
+            state.tasks = tasks;
+            state.group_store_policy = "encrypted";
+            state.version = "0.46.0";
+            drop(state);
             api
         }
 
         async fn add_group(&self, group_id: &str, name: &str) {
-            self.state.lock().await.groups.push(NamedGroupDetails {
-                group_id: group_id.to_owned(),
-                name: name.to_owned(),
-                members: vec![NamedGroupMember {
-                    agent_id: AGENT_A.to_owned(),
-                    state: Some("active".to_owned()),
-                }],
-            });
+            self.state
+                .lock()
+                .await
+                .groups
+                .push(group_details(group_id, name));
         }
 
         async fn join_count(&self) -> usize {
@@ -1931,7 +2094,14 @@ mod tests {
                 .collect())
         }
 
+        async fn version(&self) -> client::Result<String> {
+            Ok(self.state.lock().await.version.to_owned())
+        }
+
         async fn get_named_group(&self, group_id: &str) -> client::Result<NamedGroupDetails> {
+            if self.state.lock().await.stuck_group == Some(group_id) {
+                std::future::pending::<()>().await;
+            }
             self.state
                 .lock()
                 .await
@@ -1952,14 +2122,7 @@ mod tests {
         ) -> client::Result<JoinedGroup> {
             let mut state = self.state.lock().await;
             state.joins.push(invite.to_owned());
-            let group = NamedGroupDetails {
-                group_id: "group-a".to_owned(),
-                name: "joined group".to_owned(),
-                members: vec![NamedGroupMember {
-                    agent_id: AGENT_A.to_owned(),
-                    state: Some("active".to_owned()),
-                }],
-            };
+            let group = group_details("group-a", "joined group");
             state.groups.push(group.clone());
             Ok(JoinedGroup {
                 group_id: group.group_id,
@@ -2049,6 +2212,17 @@ mod tests {
                 .created_stores
                 .push(topic.to_owned());
             Ok(topic.to_owned())
+        }
+
+        async fn open_group_store(
+            &self,
+            group_id: &str,
+            name: &str,
+        ) -> client::Result<StoreCreateOutcome> {
+            Ok(StoreCreateOutcome {
+                id: format!("x0x/group/{group_id}/kv/{name}"),
+                policy: Some(self.state.lock().await.group_store_policy.to_owned()),
+            })
         }
 
         async fn list_kv_keys(&self, store_id: &str) -> client::Result<Vec<KvKeyEntry>> {
@@ -2542,6 +2716,123 @@ mod tests {
 
         assert!(candidates.is_empty());
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shared_project_stays_in_its_private_group() -> TestResult {
+        let api = MockApi::with_tasks(vec![task(ISSUE_A, "grouped", "empty", 3)]).await;
+        api.add_group("group-a", "team").await;
+        let tracker = grouped_tracker(api.clone(), "team")?;
+        tracker.ensure_surfaces().await?;
+        let claim = tracker
+            .claim(&IssueId::new(ISSUE_A)?, &AgentId::new(AGENT_A)?)
+            .await?;
+        tracker.heartbeat(&claim).await?;
+        let stores = |state: &MockState| -> Vec<String> {
+            state.puts.iter().map(|(store, ..)| store.clone()).collect()
+        };
+        let before = stores(&*api.state.lock().await);
+        assert!(!before.is_empty());
+        for store in &before {
+            assert_eq!(store, "x0x/group/group-a/kv/symphony-list-a");
+        }
+        assert!(api.state.lock().await.created_stores.is_empty());
+
+        // An admin opens the group to everyone: nothing is read or written.
+        let set_policy = |policy: Option<&'static str>| {
+            let api = api.clone();
+            async move {
+                api.state.lock().await.groups[0].policy = policy.map(|policy| GroupPolicy {
+                    confidentiality: Some(policy.to_owned()),
+                });
+                tokio::time::advance(GROUP_CHECK_LASTS).await;
+            }
+        };
+        for policy in [Some("signed_public"), Some("something new"), None] {
+            set_policy(policy).await;
+            let read = tracker.list_issues().await;
+            assert!(
+                matches!(read, Err(TrackerError::GroupNotPrivate { .. })),
+                "{read:?}"
+            );
+            assert!(tracker.heartbeat(&claim).await.is_err());
+        }
+        assert_eq!(stores(&*api.state.lock().await), before);
+        set_policy(Some("mls_encrypted")).await;
+        let set_membership = |state: &'static str| {
+            let api = api.clone();
+            async move {
+                api.state.lock().await.groups[0].membership_state = Some(state.to_owned());
+                tokio::time::advance(GROUP_CHECK_LASTS).await;
+            }
+        };
+        set_membership("removed").await;
+        assert!(tracker.heartbeat(&claim).await.is_err());
+        set_membership("active").await;
+        tracker.heartbeat(&claim).await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_x0xd_that_does_not_encrypt_task_lists_is_refused() -> TestResult {
+        let api = MockApi::with_tasks(Vec::new()).await;
+        api.add_group("group-a", "team").await;
+        for (version, works) in [
+            ("0.45.9", false),
+            ("unknown", false),
+            ("0.46.0", true),
+            ("0.70.0-rc.1", true),
+            ("1.0.0", true),
+        ] {
+            api.state.lock().await.version = version;
+            let issues = grouped_tracker(api.clone(), "team")?.list_issues().await;
+            assert_eq!(issues.is_ok(), works, "{version}: {issues:?}");
+        }
+        api.state.lock().await.stuck_group = Some("group-a");
+        let waited = grouped_tracker(api, "team")?.list_issues().await;
+        assert!(waited.is_err_and(|error| error.is_unavailable()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unencrypted_store_is_only_for_public_projects() -> TestResult {
+        let api = MockApi::with_tasks(Vec::new()).await;
+        api.add_group("group-a", "team").await;
+        api.state.lock().await.group_store_policy = "signed";
+        let refused = grouped_tracker(api.clone(), "team")?.list_issues().await;
+        assert!(matches!(refused, Err(TrackerError::GroupNotPrivate { .. })));
+        api.state.lock().await.groups[0].policy = None;
+        X0xCrdtTracker::builder("mock://x0xd", "list-a", AgentId::new(AGENT_A)?)
+            .client(api)
+            .group("team")
+            .public(true)
+            .build()?
+            .list_issues()
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_start_waits_for_a_join_but_not_forever() -> TestResult {
+        let api = MockApi::with_tasks(Vec::new()).await;
+        api.add_group("group-a", "team").await;
+        let set = |membership: &'static str| {
+            let api = api.clone();
+            async move {
+                api.state.lock().await.groups[0].membership_state = Some(membership.to_owned());
+            }
+        };
+        set("pending_authority_commit").await;
+        let tracker = grouped_tracker(api.clone(), "team")?;
+        let gave_up = tracker.ensure_surfaces().await;
+        assert!(gave_up.is_err_and(|error| error.is_unavailable()));
+
+        let joined = async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            set("active").await;
+        };
+        let (started, ()) = tokio::join!(tracker.ensure_surfaces(), joined);
+        Ok(started?)
     }
 
     #[tokio::test]
