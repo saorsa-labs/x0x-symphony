@@ -248,8 +248,14 @@ impl Manager {
         };
         let mut handle = WorkspaceHandle::new(issue.id.clone(), canonical_path, created_now);
         // Older versions wrote only the commit.
-        handle.start_commit = read_start(&record)?
-            .map(|text| serde_json::from_str(&text).map_or(text, |start: Start| start.commit));
+        let text = read_start(&record)?;
+        let start = text
+            .as_ref()
+            .and_then(|text| serde_json::from_str::<Start>(text).ok());
+        if let Some(project) = &self.config.project {
+            project.check_copy(start.as_ref())?;
+        }
+        handle.start_commit = start.map(|start| start.commit).or(text);
         Ok(handle)
     }
 

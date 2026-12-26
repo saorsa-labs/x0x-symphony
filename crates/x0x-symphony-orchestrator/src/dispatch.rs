@@ -728,7 +728,12 @@ where
             self.runner.capabilities(),
             self.clock.now(),
         )?;
-        let handle = self.workspace.create(&issue).await?;
+        let Some(handle) = self
+            .prepare_workspace(&mut guard, claim, &issue, &mut proof)
+            .await?
+        else {
+            return Ok(Resolution::Blocked);
+        };
         let workspace_path = handle.path.clone();
 
         if self
@@ -813,6 +818,26 @@ where
         }
     }
 
+    /// Nothing if this job may not go on in its workspace. Then it waits for its
+    /// owner, and other jobs go on. Any other error can concern them all.
+    async fn prepare_workspace(
+        &self,
+        guard: &mut HeldClaim<'_, T, R, W>,
+        claim: &Claim,
+        issue: &Issue,
+        proof: &mut ProofRun,
+    ) -> Result<Option<WorkspaceHandle>> {
+        match self.workspace.create(issue).await {
+            Err(SymphonyError::LimitReached(why)) => {
+                let detail = paused_text(Some(&why), None);
+                self.pause_job(guard, claim, detail, proof).await?;
+                proof.finish(1, self.clock.now())?;
+                Ok(None)
+            }
+            created => Ok(Some(created?)),
+        }
+    }
+
     /// Hand finished work over, unless the claim ended in the meantime. The
     /// workspace stays if it may hold the only copy of the work.
     async fn hand_over(
@@ -877,6 +902,16 @@ where
     ) -> Result<()> {
         let changed = count_changed_files(self.runner.as_ref(), handle).await;
         let detail = paused_text(outcome.summary.as_deref(), changed);
+        self.pause_job(guard, claim, detail, proof).await
+    }
+
+    async fn pause_job(
+        &self,
+        guard: &mut HeldClaim<'_, T, R, W>,
+        claim: &Claim,
+        detail: String,
+        proof: &ProofRun,
+    ) -> Result<()> {
         proof.record_failed_attempt(&detail)?;
         guard.cancel_heartbeat();
         // It waits for its owner's yes, and this is the reason that lists can

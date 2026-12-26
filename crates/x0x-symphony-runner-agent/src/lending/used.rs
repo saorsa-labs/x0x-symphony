@@ -8,14 +8,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
-use super::{now, DAY};
+use super::{now, service::ENDED, DAY};
 use crate::{
     terms::{load, write},
     Result,
 };
 
 /// What a friend is told when nothing is left for today.
-pub(super) const USED_UP: &str = "today's share of the lent model is used up";
+pub(crate) const USED_UP: &str = "today's share of the lent model is used up";
 
 /// What a friend may use on one day. Days begin at midnight UTC.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -61,6 +61,14 @@ pub(super) fn until_tomorrow() -> u64 {
     DAY - now() % DAY
 }
 
+impl DayLimits {
+    /// Whether there is room for another request on `day`.
+    pub(crate) fn allow(&self, day: &Day) -> bool {
+        self.requests.is_none_or(|most| day.requests < most)
+            && self.tokens.is_none_or(|most| day.tokens < most)
+    }
+}
+
 impl Used {
     pub(super) fn open(file: PathBuf, limits: DayLimits) -> Result<Arc<Self>> {
         let day = Mutex::new(Some(load(&file)?));
@@ -80,12 +88,7 @@ impl Used {
         self.lock()
             .as_mut()
             .map(Self::turn)
-            .is_some_and(|day| self.allows(day))
-    }
-
-    fn allows(&self, day: &Day) -> bool {
-        self.limits.requests.is_none_or(|most| day.requests < most)
-            && self.limits.tokens.is_none_or(|most| day.tokens < most)
+            .is_some_and(|day| self.limits.allow(day))
     }
 
     /// Count a request that may use `tokens`.
@@ -95,9 +98,9 @@ impl Used {
     /// Returns what to tell the friend.
     pub(super) fn start(self: &Arc<Self>, tokens: u64) -> std::result::Result<Charge, String> {
         let mut day = self.lock();
-        let day = day.as_mut().ok_or("this loan has ended")?;
+        let day = day.as_mut().ok_or(ENDED)?;
         Self::turn(day);
-        if !self.allows(day) {
+        if !self.limits.allow(day) {
             return Err(USED_UP.to_owned());
         }
         let mut next = day.clone();

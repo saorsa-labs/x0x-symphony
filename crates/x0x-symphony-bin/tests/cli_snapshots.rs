@@ -287,6 +287,47 @@ async fn lent_models() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[tokio::test]
+async fn borrowed_models() -> Result<(), Box<dyn Error>> {
+    let stub = spawn_stub_daemon().await?;
+    let ask = |args: &[&str]| {
+        let mut all = vec!["x0x-symphony", "--server", &stub.server];
+        all.extend(["--token", "stub-token"]);
+        all.extend(args);
+        CommandLine::try_parse_from(all).map(cli::run)
+    };
+    let listed = "borrowed:\n\
+                  - osprey: Org/osprey from Rowan until 2027-01-25. it has ended\n\
+                  on offer:\n\
+                  - 1a2b3c4d from Rowan, until 2027-01-25\n\
+                  - 5e6f7a8b from cc33, whom x0x does not trust yet, until 2027-01-25\n\
+                  `x0x-symphony borrow ID` asks the lender what it is.\n";
+    let borrowed = "Borrowed kestrel from Rowan until 2027-01-25. It is called k here.\n\
+                    To use it, say so in agents.yaml, for an agent and for each project:\n  \
+                    agents:\n    pi: {model: {loan: k}}\n  \
+                    projects:\n    PROJECT: {folder: FOLDER, loans: [k]}\n\
+                    Then restart x0x-symphonyd.\n";
+    let returned = "Given back. Jobs that use it stop now. Its lender is not told.\n";
+    for (args, stdout) in [
+        (&["borrow"][..], listed),
+        (&["borrow", "1a2b3c4d", "--as", "k", "--yes"], borrowed),
+        (&["return", "k"], returned),
+    ] {
+        assert_eq!(ask(args)?.await?, cli::Output::success(stdout));
+    }
+    let unasked = ask(&["borrow", "1a2b3c4d"])?.await?;
+    assert_eq!(unasked.exit_code, 1, "no terminal, so nobody can say yes");
+    for part in [
+        "Rowan lends you kestrel until 2027-01-25. Their agent is cc33.",
+        "3 of 9 requests, 42 tokens",
+        "Rowan can read everything",
+        "Nothing is borrowed yet",
+    ] {
+        assert!(unasked.stderr.contains(part), "{}", unasked.stderr);
+    }
+    Ok(())
+}
+
 #[test]
 fn workers_help_snapshot() -> Result<(), Box<dyn Error>> {
     assert_eq!(
@@ -473,6 +514,9 @@ async fn spawn_stub_daemon() -> Result<StubDaemon, Box<dyn Error>> {
         .route("/symphony/tasks/{id}/keep", post(stub_keep))
         .route("/symphony/loans", get(stub_loans).post(stub_lend))
         .route("/symphony/loans/{id}", delete(stub_unlend))
+        .route("/symphony/borrowed", get(stub_borrowed).post(stub_borrow))
+        .route("/symphony/borrowed/{name}", delete(|| async { "null" }))
+        .route("/symphony/offers/{id}", get(stub_offer))
         .route("/symphony/status", get(stub_status))
         .route("/symphony/workers", get(stub_workers))
         .route("/symphony/routes", get(stub_routes))
@@ -523,6 +567,38 @@ fn loan() -> serde_json::Value {
         "today": {"date": "2026-12-26", "requests": 3, "tokens": 42},
         "open": true, "problem": null,
     })
+}
+
+fn offer(id: &str, trusted: bool) -> serde_json::Value {
+    json!({
+        "id": id, "lender": "cc33", "lender_name": trusted.then_some("Rowan"),
+        "trusted": trusted, "ends": 1_800_835_200_u64,
+    })
+}
+
+async fn stub_borrowed() -> Json<serde_json::Value> {
+    let osprey = json!({
+        "name": "osprey", "model": "Org/osprey", "lender": "cc33", "lender_name": "Rowan",
+        "ends": 1_800_835_200_u64, "problem": "it has ended",
+    });
+    let offers = [offer("1a2b3c4d", true), offer("5e6f7a8b", false)];
+    Json(json!({"offers": offers, "borrowed": [osprey], "problem": null}))
+}
+
+async fn stub_offer(Path(id): Path<String>) -> Json<serde_json::Value> {
+    Json(json!({
+        "offer": offer(&id, true), "model": "kestrel",
+        "limits": {"requests": 9, "tokens": null},
+        "today": {"date": "2026-12-26", "requests": 3, "tokens": 42},
+    }))
+}
+
+async fn stub_borrow(Json(wish): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    assert_eq!(wish["model"], "kestrel");
+    Json(json!({
+        "name": wish["name"], "model": "kestrel", "lender": "cc33", "lender_name": "Rowan",
+        "ends": 1_800_835_200_u64, "problem": null,
+    }))
 }
 
 async fn stub_loans() -> Json<serde_json::Value> {

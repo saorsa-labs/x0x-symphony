@@ -36,6 +36,7 @@ use x0x_symphony_core::{
     VerificationNotice, WorkerCard, APPROVAL_CONTEXT, SIGN_ALGORITHM,
 };
 use x0x_symphony_runner_agent::{
+    borrowing::{BorrowedView, Borrowing, Borrowings, NewBorrow, OfferTerms},
     lending::{Ended, Lending, LoanView, NewLoan},
     Renewal,
 };
@@ -70,6 +71,7 @@ pub struct AppState {
     results: Option<Results>,
     /// The models lent to friends.
     lending: Option<Arc<Lending>>,
+    borrowing: Option<Borrowing>,
     events_tx: broadcast::Sender<EventNotice>,
 }
 
@@ -411,6 +413,7 @@ impl AppState {
             data_dir: None,
             results: None,
             lending: None,
+            borrowing: None,
             events_tx,
         }
     }
@@ -467,6 +470,20 @@ impl AppState {
     pub fn with_lending(mut self, lending: Option<Arc<Lending>>) -> Self {
         self.lending = lending;
         self
+    }
+
+    /// Return a copy that can borrow models from friends.
+    #[must_use]
+    pub fn with_borrowing(mut self, borrowing: Option<Borrowing>) -> Self {
+        self.borrowing = borrowing;
+        self
+    }
+
+    fn borrowing(&self) -> Result<Borrowing, Error> {
+        self.borrowing.clone().ok_or_else(|| {
+            let why = "this daemon borrows no models. Its log says why";
+            Error::ServiceUnavailable(why.to_owned())
+        })
     }
 
     fn lending(&self) -> Result<Arc<Lending>, Error> {
@@ -594,6 +611,9 @@ pub fn build_router(state: AppState) -> Router {
             "/symphony/tasks/{id}/work",
             get(review_work).delete(discard_work),
         )
+        .route("/symphony/borrowed", get(borrowed).post(borrow_model))
+        .route("/symphony/borrowed/{name}", delete(return_model))
+        .route("/symphony/offers/{id}", get(offer))
         .route("/symphony/loans", get(loans).post(lend))
         .route("/symphony/loans/{id}", delete(unlend))
         .route("/symphony/status", get(status))
@@ -868,6 +888,32 @@ async fn discard_work(
         .await?;
     state.notify_task_changed(&id);
     Ok(Json(DiscardResponse { id }))
+}
+
+async fn borrowed(State(state): State<AppState>) -> Result<Json<Borrowings>, Error> {
+    Ok(Json(state.borrowing()?.list().await?))
+}
+
+/// Ask the lender of an offer for its terms.
+async fn offer(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<OfferTerms>, Error> {
+    Ok(Json(state.borrowing()?.terms(&id).await?))
+}
+
+async fn borrow_model(
+    State(state): State<AppState>,
+    Json(wish): Json<NewBorrow>,
+) -> Result<Json<BorrowedView>, Error> {
+    Ok(Json(state.borrowing()?.borrow(wish).await?))
+}
+
+async fn return_model(
+    State(state): State<AppState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<()>, Error> {
+    Ok(Json(state.borrowing()?.give_back(&name)?))
 }
 
 async fn loans(State(state): State<AppState>) -> Result<Json<Vec<LoanView>>, Error> {
@@ -1476,12 +1522,15 @@ impl From<&SignatureProvenance> for PendingApprovalProvenance {
 
 fn route_infos() -> Vec<RouteInfo> {
     [
+        ("DELETE", "/symphony/borrowed/{name}"),
         ("DELETE", "/symphony/loans/{id}"),
         ("DELETE", "/symphony/tasks/{id}/work"),
         ("GET", "/health"),
         ("GET", "/symphony/approvals/pending"),
+        ("GET", "/symphony/borrowed"),
         ("GET", "/symphony/events"),
         ("GET", "/symphony/loans"),
+        ("GET", "/symphony/offers/{id}"),
         ("GET", "/symphony/proofs"),
         ("GET", "/symphony/proofs/{issue_id}/{ts}/manifest.json"),
         ("GET", "/symphony/proofs/{issue_id}/{ts}/stdout.log"),
@@ -1494,6 +1543,7 @@ fn route_infos() -> Vec<RouteInfo> {
         ("GET", "/symphony/tasks/{id}/work"),
         ("GET", "/symphony/workers"),
         ("POST", "/symphony/approvals/{id}"),
+        ("POST", "/symphony/borrowed"),
         ("POST", "/symphony/claim/{id}"),
         ("POST", "/symphony/handoff/{id}"),
         ("POST", "/symphony/issues"),

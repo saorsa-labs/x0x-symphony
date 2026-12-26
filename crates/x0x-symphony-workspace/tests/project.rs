@@ -202,6 +202,24 @@ fn history_can_be_left_out() -> TestResult {
 }
 
 #[test]
+fn a_copy_with_history_is_not_used_once_it_may_not_have_any() -> TestResult {
+    let dir = TempDir::new()?;
+    let folder = project(&dir)?;
+    let with = manager(&dir, Project::new(&folder, 50))?;
+    let without = manager(&dir, Project::new(&folder, 50).without_history())?;
+    let job = start(&with)?;
+    let refused = start(&without).err().ok_or("it was used")?.to_string();
+    assert!(refused.contains("Make a new job"), "{refused}");
+    assert!(start(&manager(&dir, Project::new(&folder, 0))?).is_ok());
+    assert!(job.path.exists(), "the work so far stays");
+    with.destroy_workspace(job)?;
+    start(&without)?;
+    assert!(!start(&without)?.created_now, "its own copy goes on");
+    assert!(!start(&with)?.created_now);
+    Ok(())
+}
+
+#[test]
 fn a_worktree_can_be_a_project() -> TestResult {
     let dir = TempDir::new()?;
     let folder = project(&dir)?;

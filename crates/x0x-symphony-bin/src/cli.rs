@@ -14,8 +14,10 @@ use x0x_symphony_workspace::{Kept, Review};
 
 use crate::{client, config::WorkflowConfig};
 
+mod borrow;
 mod loans;
 
+pub use borrow::BorrowArgs;
 pub use loans::LendArgs;
 
 /// Result alias for CLI dispatch.
@@ -83,6 +85,13 @@ pub enum Commands {
     Discard {
         /// Issue id of the job.
         id: String,
+    },
+    /// List the models that friends offer you over x0x, or borrow one.
+    Borrow(BorrowArgs),
+    /// Give a borrowed model back. Jobs that use it stop.
+    Return {
+        /// Its name here, as `borrow` shows it.
+        name: String,
     },
     /// Lend a model on this machine to a friend, over x0x.
     Lend(LendArgs),
@@ -311,6 +320,8 @@ async fn run_daemon_command(command_line: &CommandLine, command: &Commands) -> R
             let discarded = client.discard(id).await;
             daemon_output(discarded.map(|_| "Thrown away.\n".to_owned()))
         }
+        Commands::Borrow(args) => borrow::borrow(&client, args).await,
+        Commands::Return { name } => borrow::give_back(&client, name).await,
         Commands::Lend(args) => loans::lend(&client, args).await,
         Commands::Loans => loans::loans(&client).await,
         Commands::Unlend { id } => loans::unlend(&client, id).await,

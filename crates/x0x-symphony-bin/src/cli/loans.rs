@@ -41,18 +41,9 @@ pub struct LendArgs {
 
 pub(super) async fn lend(client: &SymphonyClient, args: &LendArgs) -> Result<Output> {
     if !args.yes {
-        let terms = format_terms(args);
-        if !std::io::stdin().is_terminal() {
-            let more = "Nothing is lent yet. Add --yes to agree.\n";
-            return Ok(Output::failure(format!("{terms}{more}")));
-        }
-        eprint!("{terms}Lend it? [y/N] ");
-        let _ = std::io::stderr().flush();
-        // Nobody else needs this thread while we wait.
-        let mut answer = String::new();
-        let read = std::io::stdin().lock().read_line(&mut answer);
-        if read.is_err() || !matches!(answer.trim(), "y" | "Y" | "yes" | "Yes") {
-            return Ok(Output::failure("Nothing is lent.\n"));
+        let answer = agreed(&format_terms(args), "Lend it?", "Nothing is lent");
+        if let Err(refused) = answer {
+            return Ok(refused);
         }
     }
     let wish = NewLoan {
@@ -72,6 +63,26 @@ pub(super) async fn lend(client: &SymphonyClient, args: &LendArgs) -> Result<Out
     };
     let lent = client.lend(&wish).await;
     daemon_output(lent.map(|lent| format_lent(&lent)))
+}
+
+/// Show the terms and ask. The error is what to print if the answer is not yes.
+pub(super) fn agreed(
+    terms: &str,
+    question: &str,
+    nothing: &str,
+) -> std::result::Result<(), Output> {
+    if !std::io::stdin().is_terminal() {
+        let more = format!("{nothing} yet. Add --yes to agree.\n");
+        return Err(Output::failure(format!("{terms}{more}")));
+    }
+    eprint!("{terms}{question} [y/N] ");
+    let _ = std::io::stderr().flush();
+    // Nobody else needs this thread while we wait.
+    let mut answer = String::new();
+    let read = std::io::stdin().lock().read_line(&mut answer);
+    let yes = read.is_ok() && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes");
+    yes.then_some(())
+        .ok_or_else(|| Output::failure(format!("{nothing}.\n")))
 }
 
 pub(super) async fn loans(client: &SymphonyClient) -> Result<Output> {
@@ -161,14 +172,14 @@ fn format_loans(loans: &[LoanView]) -> String {
     join_lines(&lines)
 }
 
-fn share(used: u64, most: Option<u64>, what: &str) -> String {
+pub(super) fn share(used: u64, most: Option<u64>, what: &str) -> String {
     match most {
         Some(most) => format!("{used} of {most} {what}"),
         None => format!("{used} {what}"),
     }
 }
 
-fn day(seconds: u64) -> String {
+pub(super) fn day(seconds: u64) -> String {
     i64::try_from(seconds)
         .ok()
         .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))

@@ -164,6 +164,8 @@ struct StubWorkspace {
     /// When true, `create` fails — used to exercise the budget-slot guard on the
     /// `?` error path of `run_claim`.
     create_fails: bool,
+    /// The issue whose old workspace may not be used any more.
+    refuses: Option<&'static str>,
 }
 
 #[async_trait]
@@ -176,6 +178,10 @@ impl Workspace for StubWorkspace {
             return Err(x0x_symphony_core::SymphonyError::Tracker(
                 "stub create failed".into(),
             ));
+        }
+        if self.refuses == Some(issue.identifier.as_str()) {
+            let why = "its copy cannot be used".to_owned();
+            return Err(x0x_symphony_core::SymphonyError::LimitReached(why));
         }
         let path = self.root.join(issue.identifier.as_str());
         std::fs::create_dir_all(&path)
@@ -5169,6 +5175,35 @@ async fn budget_slot_released_on_workspace_create_error() -> Result<(), Box<dyn 
     assert!(
         second.is_some(),
         "budget slot must be released on the error path"
+    );
+    Ok(())
+}
+
+/// Its owner is told, and the daemon goes on with other work.
+#[tokio::test]
+async fn a_workspace_that_may_not_be_used_blocks_only_its_own_job() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let tracker = Arc::new(StubTracker::with(vec![
+        make_issue("XSY-9401", "todo")?,
+        make_issue("XSY-9402", "todo")?,
+    ]));
+    let workspace = Arc::new(StubWorkspace {
+        root: tmp.path().to_path_buf(),
+        refuses: Some("XSY-9401"),
+        ..StubWorkspace::default()
+    });
+    let config = config_with(RetryPolicy::default(), 1)?;
+    let runner = Arc::new(StubRunner::succeeding());
+    let orc = orc(Arc::clone(&tracker), runner, workspace, sysclock(), config);
+    let mut ends = Vec::new();
+    while let Some(claim) = orc.claim_next().await? {
+        ends.push(orc.run_claim(claim).await?);
+    }
+    assert_eq!(ends, [Resolution::Blocked, Resolution::Completed]);
+    let reason = blocked_reason(&tracker)?;
+    assert_eq!(
+        reason.message,
+        "Paused: its copy cannot be used. The copy is kept."
     );
     Ok(())
 }

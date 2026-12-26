@@ -4,6 +4,7 @@
 
 mod acp;
 pub mod api;
+pub mod borrowing;
 mod check;
 pub mod config;
 mod credential;
@@ -20,6 +21,7 @@ mod runner;
 mod session;
 mod terms;
 mod usage;
+mod x0xd;
 
 pub use config::{AgentSpec, AgentsConfig, JobLimits, ProjectSpec};
 pub use credential::SignIn;

@@ -241,7 +241,61 @@ What to know:
 - The key that comes with a loan is the grant's id, which programs with access to
   x0xd on either machine can read.
 
-Using a loan in a job is the next step and not here yet.
+## Borrowing a model
+
+A friend who lends you a model tells your x0x, not you. This shows what is on
+offer, asks the lender of one of them for its terms, and borrows it once you agree:
+
+```bash
+x0x-symphony borrow
+x0x-symphony borrow ID
+x0x-symphony return NAME
+```
+
+Then say in `agents.yaml` which agent uses it, and on which projects. Restart
+`x0x-symphonyd` afterwards:
+
+```yaml
+agents:
+  pi:
+    model: {loan: kestrel}
+projects:
+  app:
+    folder: ~/code/app
+    loans: [kestrel]
+```
+
+What a lender can do:
+
+- **Read what the job reads.** Everything that the agent sends to its model goes to
+  your friend's machine: your files, the agent's work and what its commands print.
+  So a job has to name a project, and that project has to list the loan. The copy
+  that the job works on never has the project's git history, whatever `history`
+  says. A job that began with a copy that has it is not continued. Outgoing requests are **not** searched for passwords or keys, and files
+  that git tracks are copied even if they hold some.
+- **Steer the agent.** Whoever runs the model decides what it answers, and nobody
+  can check from afar which model that is. The agent stays in the strict sandbox.
+  An agent with `hosts` or `listen` cannot use a borrowed model, because that
+  would be a second way out. Folders in `read_only` are open to it as always.
+
+What to know:
+
+- x0x connects you only with agents that you trust: `x0x trust set AGENT trusted`.
+  That also lets this agent's messages wake agents that you enrolled in x0x.
+- **When the lender is away**, ends the loan or has no share left for today, the
+  job waits and says why. `x0x-symphony resume` lets it go on. That renews the
+  job's own limits only if it had reached one too. No other model
+  takes over.
+- Everybody who can see the job can read why it waits. That text has the model's
+  name, but not the lender's. The proof on your machine has the lender's agent id.
+- Only agents that use `POST /chat/completions` can use a borrowed model: `pi`,
+  `grok`, or your own.
+- The way to the lender is open only while a job runs. Other programs on your
+  machine can connect to it, but they do not have the loan's key. If x0xd stops
+  during a job, another program could take over the port and get the job's next
+  request.
+- `return` stops the jobs that use the model. Your friend is not told, and until
+  they take the loan back you can borrow it again.
 
 ## Limits
 

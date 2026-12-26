@@ -42,6 +42,7 @@ const NAMES_IN_LOG: usize = 10;
 pub struct Project {
     folder: PathBuf,
     history: u32,
+    never_history: bool,
 }
 
 /// Where a job started. Kept where the agent cannot change it.
@@ -53,6 +54,9 @@ pub(crate) struct Start {
     pub(crate) base: Option<String>,
     /// Files that the owner had changed or added since `base`.
     pub(crate) unfinished: Vec<String>,
+    /// How many commits were copied at most. Older versions did not say.
+    #[serde(default)]
+    history: Option<u32>,
 }
 
 impl Project {
@@ -63,7 +67,17 @@ impl Project {
         Self {
             folder: folder.into(),
             history,
+            never_history: false,
         }
+    }
+
+    /// Leave the history out, and refuse to go on with a copy that has it. For
+    /// a model that is somebody else's.
+    #[must_use]
+    pub const fn without_history(mut self) -> Self {
+        self.history = 0;
+        self.never_history = true;
+        self
     }
 
     /// Check that jobs under `root` can start from this project.
@@ -82,6 +96,14 @@ impl Project {
             return Err(self.error("is not the top folder of a git repository"));
         }
         Ok(self)
+    }
+
+    /// Refuse a copy that has the project's history if it may not.
+    pub(crate) fn check_copy(&self, start: Option<&Start>) -> Result<()> {
+        if self.never_history && start.is_none_or(|start| start.history != Some(0)) {
+            return Err(Error::HasHistory);
+        }
+        Ok(())
     }
 
     pub(crate) fn folder(&self) -> &Path {
@@ -123,6 +145,7 @@ impl Project {
             commit: trimmed(&commit),
             base,
             unfinished,
+            history: Some(self.history),
         })
     }
 

@@ -29,6 +29,7 @@ use x0x_symphony_runner_shell::{
 };
 
 use crate::{
+    borrowing::Borrowing,
     check,
     config::{AgentSpec, AgentsConfig},
     permission::{AllowedKinds, Decider},
@@ -48,6 +49,7 @@ pub struct AgentRunner {
     /// Where it is written down what each job has used.
     jobs: PathBuf,
     decider: Arc<dyn Decider>,
+    borrowing: Option<Borrowing>,
     capabilities: RunnerCapabilities,
     sessions: Mutex<BTreeMap<SessionId, Arc<Entry>>>,
     next: AtomicU64,
@@ -101,6 +103,7 @@ impl AgentRunner {
             name,
             decider: Arc::new(AllowedKinds(agent.permissions.clone())),
             agent: Arc::new(agent),
+            borrowing: None,
             tool_folders,
             jobs: jobs_folder(data_dir),
             capabilities,
@@ -114,6 +117,20 @@ impl AgentRunner {
     pub fn with_decider(mut self, decider: Arc<dyn Decider>) -> Self {
         self.decider = decider;
         self
+    }
+
+    /// Let the agent use the models that friends lend. Without this, jobs that
+    /// need one wait.
+    #[must_use]
+    pub fn with_borrowing(mut self, borrowing: Option<Borrowing>) -> Self {
+        self.borrowing = borrowing;
+        self
+    }
+
+    /// The name of the borrowed model that the agent uses, if it does.
+    #[must_use]
+    pub fn loan(&self) -> Option<&str> {
+        self.agent.loan()
     }
 
     /// Check that a job could start: sandbox, model and program are there.
@@ -236,6 +253,7 @@ impl Runner for AgentRunner {
             &ctx.workspace_path,
             record.clone(),
             meter,
+            self.borrowing.as_ref(),
         )
         .await
         .map_err(SymphonyError::from)?;
@@ -287,7 +305,9 @@ impl Runner for AgentRunner {
         command: &[String],
         limit: std::time::Duration,
     ) -> x0x_symphony_core::Result<Option<CheckOutcome>> {
-        check::run(&self.agent, &self.tool_folders, workspace, command, limit)
+        let loans = self.borrowing.as_ref().map(Borrowing::file);
+        let (agent, folders) = (&self.agent, &self.tool_folders);
+        check::run(agent, folders, workspace, command, limit, loans.as_deref())
             .await
             .map(Some)
             .map_err(SymphonyError::from)

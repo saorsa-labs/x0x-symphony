@@ -29,6 +29,7 @@ use tokio::{
 use crate::{
     acp::short,
     api::Api,
+    borrowing::over,
     config::{is_loopback, is_plain_path, ModelSpec, MODEL_IN_PATH},
     credential::{Secret, SignIn},
     discover::read_models,
@@ -75,6 +76,8 @@ struct Rules {
     upstream: String,
     api: Api,
     hosted_tools: bool,
+    /// Whether a friend lends the model.
+    borrowed: bool,
     model: String,
     allow: BTreeSet<String>,
     forward_headers: BTreeSet<String>,
@@ -150,6 +153,7 @@ impl Gateway {
             upstream: model.url.trim_end_matches('/').to_owned(),
             api: model.api,
             hosted_tools: model.hosted_tools,
+            borrowed: model.loan.is_some(),
             model: model.id.clone(),
             also: model.also.clone(),
             allow: allow.clone(),
@@ -363,6 +367,11 @@ impl Rules {
             not_answered(&mut count);
             let retry = answer.headers().get(header::RETRY_AFTER).cloned();
             let text = error_text(answer, secret.as_ref()).await;
+            if let Some(why) = self.borrowed.then(|| over(status, &text)).flatten() {
+                let why = format!("the borrowed model {}: {why}", self.model);
+                self.meter.wait(why);
+                return refusal(StatusCode::SERVICE_UNAVAILABLE, "the loan is over for now");
+            }
             if self.refuses_sign_in(status, &text) {
                 let hint = self.sign_in.renew_hint();
                 // It can also be an account without credit, or a country.
@@ -443,6 +452,10 @@ impl Rules {
     }
 
     fn refuses_sign_in(&self, status: StatusCode, error: &str) -> bool {
+        // A lender refuses single requests that way.
+        if self.borrowed {
+            return false;
+        }
         // Google says 400 to a wrong key. Its message can repeat the agent's
         // words, so only the reason counts.
         let wrong_key = || {
@@ -535,7 +548,8 @@ impl Rules {
         let not_found = status == StatusCode::NOT_FOUND;
         // Some servers say 400, but that has many other reasons.
         let named = status == StatusCode::BAD_REQUEST && error.contains(model);
-        if !(not_found || named) || !for_owners_model {
+        // A lender has one model, which the owner cannot change in agents.yaml.
+        if !(not_found || named) || !for_owners_model || self.borrowed {
             return None;
         }
         let mut ask = self.api.list_models(&self.client, &self.upstream);
@@ -564,7 +578,7 @@ fn path_of(target: &str) -> &str {
 }
 
 /// The message in an error, short enough to show.
-fn said(error: &str) -> Option<String> {
+pub(crate) fn said(error: &str) -> Option<String> {
     let error: serde_json::Value = serde_json::from_str(error).ok()?;
     error.pointer("/error/message")?.as_str().map(short)
 }
@@ -768,6 +782,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
         let (url, seen) = upstream(answer).await;
         let model = ModelSpec {
+            loan: None,
             url,
             api,
             hosted_tools,

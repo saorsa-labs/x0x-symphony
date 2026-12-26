@@ -39,6 +39,11 @@ pub(crate) struct Used {
     pub(crate) tokens: u64,
     /// Answers for which the model server stated no number of tokens.
     pub(crate) uncounted_answers: u64,
+    /// The job stopped for another reason than its limits, so its owner does
+    /// not renew them by letting it go on. Never written if it also reached one:
+    /// it could not go on then.
+    #[serde(default)]
+    waiting: bool,
 }
 
 /// Counts what a job uses and says when a limit is reached.
@@ -68,18 +73,24 @@ struct State {
 #[must_use]
 pub struct Renewal {
     file: PathBuf,
-    aside: PathBuf,
+    /// Nothing, if the job goes on with what is left.
+    aside: Option<PathBuf>,
 }
 
 impl Renewal {
-    /// Let the job for `issue` use as much again. `None` when nothing has been
-    /// counted for it on this machine.
+    /// Let the job for `issue` use as much again, if it stopped at a limit.
+    /// `None` when nothing has been counted for it on this machine.
     ///
     /// # Errors
     ///
     /// Returns an error when the count cannot be set aside.
     pub fn grant(data_dir: &Path, issue: &IssueId) -> std::io::Result<Option<Self>> {
         let file = file_for(&jobs_folder(data_dir), issue.as_str());
+        let used = std::fs::read(&file).ok();
+        let used = used.and_then(|text| serde_json::from_slice::<Used>(&text).ok());
+        if used.is_some_and(|used| used.waiting) {
+            return Ok(Some(Self { file, aside: None }));
+        }
         let aside = file.with_extension("renewing");
         match std::fs::rename(&file, &aside) {
             // One that a crash interrupted.
@@ -89,7 +100,10 @@ impl Renewal {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        Ok(Some(Self { file, aside }))
+        Ok(Some(Self {
+            file,
+            aside: Some(aside),
+        }))
     }
 
     /// Settle it: the job goes on, or else its old count comes back.
@@ -98,10 +112,13 @@ impl Renewal {
     ///
     /// Returns an error when the files cannot be changed.
     pub fn settle(self, goes_on: bool) -> std::io::Result<()> {
+        let Some(aside) = self.aside else {
+            return Ok(());
+        };
         if goes_on || self.file.exists() {
-            std::fs::remove_file(self.aside)
+            std::fs::remove_file(aside)
         } else {
-            std::fs::rename(self.aside, self.file)
+            std::fs::rename(aside, self.file)
         }
     }
 }
@@ -121,15 +138,22 @@ impl Meter {
     /// known how much is left.
     pub(crate) fn open(folder: &Path, issue: &str, limits: JobLimits) -> Result<Arc<Self>> {
         let file = file_for(folder, issue);
-        let used = match std::fs::read(&file) {
-            Ok(text) => serde_json::from_slice(&text).map_err(|error| unknown(&file, &error)),
+        let mut used = match std::fs::read(&file) {
+            Ok(text) => {
+                serde_json::from_slice::<Used>(&text).map_err(|error| unknown(&file, &error))
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Used {
                 issue: issue.to_owned(),
                 ..Used::default()
             }),
             Err(error) => Err(unknown(&file, &error)),
         }?;
+        let was_waiting = std::mem::take(&mut used.waiting);
         if let Some(why) = limits.reached_by(&used) {
+            if was_waiting {
+                // The owner may have lowered a limit. Now it is what counts.
+                write_used(&file, &used).map_err(Error::LimitReached)?;
+            }
             return Err(Error::LimitReached(why));
         }
         let places = if limits.tokens.is_some() {
@@ -247,6 +271,18 @@ impl Meter {
         self.state().current()
     }
 
+    /// Stop the job until its owner lets it go on, though it has not reached a
+    /// limit.
+    pub(crate) fn wait(&self, why: String) {
+        let mut state = self.state();
+        if self.reached.borrow().is_none() {
+            state.used.waiting = true;
+            self.save(&state);
+        }
+        drop(state);
+        self.stop_job(why);
+    }
+
     fn stop_job(&self, why: String) {
         // The first reason is the one that counts.
         self.reached.send_if_modified(|reached| {
@@ -267,13 +303,9 @@ impl Meter {
             // In advance, so that a crash cannot give time back.
             used.running_ms = used.running_ms.saturating_add(millis(TICK));
         }
-        let written = serde_json::to_vec(&used)
-            .map_err(std::io::Error::from)
-            .and_then(|text| write(&self.file, &text));
-        if let Err(error) = written {
-            // Only the kind: other people may read this, and the text has a path.
-            let why = error.kind();
-            self.stop_job(format!("cannot write down what the job uses: {why}"));
+        used.waiting &= self.limits.reached_by(&used).is_none();
+        if let Err(why) = write_used(&self.file, &used) {
+            self.stop_job(why);
         }
     }
 
@@ -379,6 +411,22 @@ pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(file: &Path) -> Res
     }
 }
 
+fn write_used(file: &Path, used: &Used) -> std::result::Result<(), String> {
+    let written = serde_json::to_vec(used)
+        .map_err(std::io::Error::from)
+        .and_then(|text| write(file, &text));
+    // Only the kind: other people may read this, and the text has a path.
+    written.map_err(|error| format!("cannot write down what the job uses: {}", error.kind()))
+}
+
+/// Write a file that [`load`] reads.
+pub(crate) fn save(file: &Path, what: &impl Serialize) -> Result<()> {
+    serde_json::to_vec_pretty(what)
+        .map_err(std::io::Error::from)
+        .and_then(|text| write(file, &text))
+        .map_err(|error| Error::io(file, error))
+}
+
 /// Replace a file, whole or not at all. Only its owner can read it.
 pub(crate) fn write(file: &Path, text: &[u8]) -> std::io::Result<()> {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
@@ -463,6 +511,52 @@ mod tests {
         again.expect("still counted").settle(true).expect("done");
         assert_eq!(calls(), 0);
         assert!(Renewal::grant(dir.path(), &issue).expect("read").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_job_that_waits_can_always_go_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let issue = IssueId::new("a").expect("id");
+        let folder = jobs_folder(dir.path());
+        let resume = || {
+            let renewal = Renewal::grant(dir.path(), &issue).expect("read");
+            renewal.expect("counted").settle(true).expect("settle");
+        };
+        let open = |limits| Meter::open(&folder, "a", limits);
+        let meter = open(LIMITS).expect("open");
+        drop(meter.ask().await.expect("call 1"));
+        meter.wait("away".to_owned());
+        resume();
+        let meter = open(LIMITS).expect("open");
+        assert_eq!(meter.used().model_calls, 1, "it goes on with what is left");
+        // The last call that it may make is the one that nobody answers.
+        drop(meter.ask().await.expect("call 2"));
+        meter.wait("away".to_owned());
+        assert_eq!(meter.reached.borrow().as_deref(), Some("away"));
+        resume();
+        let meter = open(LIMITS).expect("a limit was reached, so it is renewed");
+        assert_eq!(meter.used().model_calls, 0);
+
+        // Limits can also be reached, or lowered, after it began to wait.
+        drop(meter.ask().await.expect("call"));
+        meter.wait("away".to_owned());
+        let lower = JobLimits {
+            model_calls: 1,
+            ..LIMITS
+        };
+        assert!(why(open(lower)).contains("1 model call "));
+        resume();
+        let tokens = JobLimits {
+            tokens: Some(9),
+            ..LIMITS
+        };
+        let meter = open(tokens).expect("renewed");
+        let permit = meter.ask().await.expect("call");
+        meter.wait("away".to_owned());
+        meter.answered(None);
+        drop(permit);
+        resume();
+        assert!(open(tokens).is_ok());
     }
 
     #[tokio::test]

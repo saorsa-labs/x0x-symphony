@@ -196,7 +196,10 @@ pub fn installed_agents(config: &AgentsConfig) -> Vec<FoundAgent> {
             name: name.clone(),
             title: agent.title.clone().unwrap_or_else(|| name.clone()),
             program: find_program(name, agent).ok().map(|program| program.path),
-            model: agent.model.as_ref().map(|model| model.id.clone()),
+            model: agent.model.as_ref().map(|model| match &model.loan {
+                Some(loan) => format!("{loan}, borrowed"),
+                None => model.id.clone(),
+            }),
             needs_model: agent.needs_model(),
             to_do: agent.check_allowed(name).err().map(|why| why.to_string()),
         })
