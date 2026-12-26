@@ -357,6 +357,10 @@ impl V2StoreApi for InMemoryX0xd {
 
 #[async_trait]
 impl X0xdApi for InMemoryX0xd {
+    async fn version(&self) -> std::result::Result<String, ClientError> {
+        Ok("0.46.0".to_owned())
+    }
+
     async fn list_task_lists(&self) -> std::result::Result<Vec<TaskListEntry>, ClientError> {
         Ok(self
             .lists
@@ -402,6 +406,17 @@ impl X0xdApi for InMemoryX0xd {
         Err(ClientError::Http {
             status: StatusCode::NOT_FOUND,
             body: format!("no invite {invite}"),
+        })
+    }
+
+    async fn open_group_store(
+        &self,
+        group_id: &str,
+        _name: &str,
+    ) -> std::result::Result<StoreCreateOutcome, ClientError> {
+        Err(ClientError::Http {
+            status: StatusCode::NOT_FOUND,
+            body: format!("no group {group_id}"),
         })
     }
 

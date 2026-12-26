@@ -91,6 +91,11 @@ fn is_not_restored(status: StatusCode, body: &str) -> bool {
         && (body.contains("store not found") || body.contains("task list not found"))
 }
 
+/// An id as one part of a URL path. The id of a group's store has slashes.
+fn path_part(id: &str) -> String {
+    id.replace('%', "%25").replace('/', "%2F")
+}
+
 /// x0xd `TaskList` entry returned by `GET /task-lists`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TaskListEntry {
@@ -114,11 +119,26 @@ pub struct NamedGroupEntry {
 pub struct NamedGroupDetails {
     /// Stable MLS/named-group identifier.
     pub group_id: String,
-    /// Human-readable group name.
+    /// Human-readable group name. It may be missing until a join is complete.
+    #[serde(default)]
     pub name: String,
+    /// How far this daemon's own membership is, such as `active`.
+    #[serde(default)]
+    pub membership_state: Option<String>,
+    /// The group's policy. It may be missing until a join is complete.
+    #[serde(default)]
+    pub policy: Option<GroupPolicy>,
     /// Local roster projection returned by x0xd.
     #[serde(default)]
     pub members: Vec<NamedGroupMember>,
+}
+
+/// The part of a group's policy that says who can read its content.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GroupPolicy {
+    /// `mls_encrypted` if only members can read it.
+    #[serde(default)]
+    pub confidentiality: Option<String>,
 }
 
 /// x0xd named group member entry returned inside `GET /groups/:id`.
@@ -257,6 +277,9 @@ pub struct X0xdEvent {
 /// Async API abstraction used by the tracker and its mock tests.
 #[async_trait]
 pub trait X0xdApi: Send + Sync {
+    /// The version of x0xd, such as `0.67.1`.
+    async fn version(&self) -> Result<String>;
+
     /// List known `TaskLists`.
     async fn list_task_lists(&self) -> Result<Vec<TaskListEntry>>;
 
@@ -286,6 +309,9 @@ pub trait X0xdApi: Send + Sync {
 
     /// Create a `KvStore` with `name` and `topic`.
     async fn create_kv_store(&self, name: &str, topic: &str) -> Result<String>;
+
+    /// Open a group's own `KvStore`, or create it. Its id differs from `name`.
+    async fn open_group_store(&self, group_id: &str, name: &str) -> Result<StoreCreateOutcome>;
 
     /// List keys in a `KvStore`.
     async fn list_kv_keys(&self, store_id: &str) -> Result<Vec<KvKeyEntry>>;
@@ -530,6 +556,10 @@ pub struct StoreCreateOutcome {
 
 #[async_trait]
 impl X0xdApi for X0xdClient {
+    async fn version(&self) -> Result<String> {
+        Ok(self.get_json::<HealthResponse>("/health").await?.version)
+    }
+
     async fn list_task_lists(&self) -> Result<Vec<TaskListEntry>> {
         match self
             .get_json::<ListTaskListsResponse>("/task-lists")
@@ -557,7 +587,7 @@ impl X0xdApi for X0xdClient {
     }
 
     async fn get_named_group(&self, group_id: &str) -> Result<NamedGroupDetails> {
-        let path = format!("/groups/{group_id}");
+        let path = format!("/groups/{}", path_part(group_id));
         self.get_json(&path).await
     }
 
@@ -612,8 +642,20 @@ impl X0xdApi for X0xdClient {
         Ok(response.id)
     }
 
+    async fn open_group_store(&self, group_id: &str, name: &str) -> Result<StoreCreateOutcome> {
+        let request = OpenGroupStoreRequest {
+            name: name.to_owned(),
+        };
+        let path = format!("/groups/{}/stores", path_part(group_id));
+        let response: StoreCreateResponse = self.post_json(&path, &request).await?;
+        Ok(StoreCreateOutcome {
+            id: response.id,
+            policy: response.policy,
+        })
+    }
+
     async fn list_kv_keys(&self, store_id: &str) -> Result<Vec<KvKeyEntry>> {
-        let path = format!("/stores/{store_id}/keys");
+        let path = format!("/stores/{}/keys", path_part(store_id));
         match self.get_json::<ListKeysResponse>(&path).await? {
             ListKeysResponse::Wrapped { keys, .. } => Ok(keys),
             ListKeysResponse::Bare(entries) => Ok(entries),
@@ -627,7 +669,7 @@ impl X0xdApi for X0xdClient {
         value: &[u8],
         content_type: &str,
     ) -> Result<()> {
-        let path = format!("/stores/{store_id}/{key}");
+        let path = format!("/stores/{}/{key}", path_part(store_id));
         let request = PutValueRequest {
             value: BASE64.encode(value),
             content_type: Some(content_type.to_owned()),
@@ -637,7 +679,7 @@ impl X0xdApi for X0xdClient {
     }
 
     async fn get_kv(&self, store_id: &str, key: &str) -> Result<Option<KvValue>> {
-        let path = format!("/stores/{store_id}/{key}");
+        let path = format!("/stores/{}/{key}", path_part(store_id));
         let url = self.url(&path);
         let mut request = self.http.get(&url);
         if let Some(token) = &self.token {
@@ -710,6 +752,16 @@ impl X0xdApi for X0xdClient {
 struct CreateNamedResourceRequest {
     name: String,
     topic: String,
+}
+
+#[derive(Deserialize)]
+struct HealthResponse {
+    version: String,
+}
+
+#[derive(Serialize)]
+struct OpenGroupStoreRequest {
+    name: String,
 }
 
 #[derive(Serialize)]

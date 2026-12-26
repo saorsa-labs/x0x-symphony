@@ -7,6 +7,8 @@
 tracker:
   kind: x0x_crdt
   list_id: x0x-symphony
+  # This project is developed in the open. A private one names a `group`.
+  public: true
   project_slug: x0x-symphony
   active_states:
     - todo
@@ -21,10 +23,9 @@ tracker:
     - blocked
   id_prefix: XSY
   lock_mode: git
-  # Optional for the x0x_crdt tracker: x0xd named/MLS group id, name, or
-  # invite link/token used to scope private project task lists. Symphony asks
-  # x0xd to resolve or join this group on first tracker use and does not manage
-  # MLS keys itself.
+  # For a private project: the private x0x group that shares it, by id, name or
+  # invite. Symphony asks x0xd to resolve or join this group on first tracker use
+  # and does not manage MLS keys itself.
   # group: x0x-symphony-private
 
 # SHARDING (M2 STATIC PLACEHOLDER): retained only for historical records and

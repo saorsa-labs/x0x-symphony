@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** a workflow says who can read its project. Name a private x0x
+  group in `tracker.group`, or set `tracker.public: true`. With neither, or with
+  a group that is not private, the daemon does not start. See "Who can read a
+  project" in the operator guide.
+- **Breaking:** with `tracker.group`, claims, handoffs, check results, approvals
+  and provenance are kept in the group's own encrypted store. They were in a
+  store that people outside the group could read. Nothing is moved from the old
+  store, and the daemon reports one if it finds it. A private group needs x0xd 0.46 or later.
 - On macOS and Linux, `x0x-symphonyd` starts itself again when its environment
   holds secrets, so that other programs cannot read them there. The process id
   stays the same, and standard input is no longer passed on in that case.

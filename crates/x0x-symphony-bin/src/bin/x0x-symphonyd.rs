@@ -260,7 +260,8 @@ fn build_tracker(
         agent_id,
     )
     .worker_view(worker_view)
-    .replication_factor(workflow.sharding.replication_factor);
+    .replication_factor(workflow.sharding.replication_factor)
+    .public(workflow.tracker.public);
     if let Some(group) = &workflow.tracker.group {
         tracker_builder = tracker_builder.group(group.clone());
     }

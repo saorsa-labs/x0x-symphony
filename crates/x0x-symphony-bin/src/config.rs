@@ -110,8 +110,11 @@ pub struct TrackerConfig {
     pub kind: String,
     /// x0xd `TaskList` id used by the CRDT tracker.
     pub list_id: String,
-    /// Optional x0xd named/MLS group for group-scoped CRDT trackers.
+    /// The private x0xd group that shares this project.
     pub group: Option<String>,
+    /// Whether anyone may read this project. Without it, a private `group` is
+    /// required.
+    pub public: bool,
     /// Active states configured for dispatch.
     pub active_states: Vec<String>,
     /// Terminal states used for blocker resolution.
@@ -437,6 +440,23 @@ fn parse_tracker(root: &Map<String, Value>, problems: &mut Vec<String>) -> Optio
             legacy
         };
     let group = optional_non_empty_string(tracker, "tracker.group", problems);
+    let public = optional_bool(tracker, "tracker.public", problems).unwrap_or(false);
+    let is_v2 = list_id
+        .as_deref()
+        .is_some_and(x0x_symphony_tracker_x0x_crdt::v2::V2ListRef::is_v2_namespace);
+    if is_v2 && (group.is_some() || !public) {
+        problems.push(
+            "`symphony2:` lists are not encrypted yet: remove `tracker.group`, and set \
+             `tracker.public: true` if anyone on the network may read this project"
+                .to_owned(),
+        );
+    } else if group.is_none() && !public {
+        problems.push(
+            "without `tracker.group`, anyone on the network could read this project; name a \
+             private x0x group, or set `tracker.public: true` if that is fine"
+                .to_owned(),
+        );
+    }
     let active_states = match optional_string_list(tracker, "tracker.active_states") {
         Some(states) => states,
         None => vec!["todo".to_owned()],
@@ -464,6 +484,7 @@ fn parse_tracker(root: &Map<String, Value>, problems: &mut Vec<String>) -> Optio
         kind,
         list_id: list_id?,
         group,
+        public,
         active_states,
         terminal_states,
         v2_store_policy,

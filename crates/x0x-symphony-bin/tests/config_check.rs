@@ -507,20 +507,28 @@ fn with_required_signing(workflow: &str) -> String {
 }
 
 #[test]
-fn tracker_group_is_optional_and_preserved() -> Result<(), Box<dyn Error>> {
-    let workflow = workflow_missing("none").replace(
-        "tracker:\n  kind: x0x_crdt\n  list_id: x0x-symphony\n",
-        concat!(
-            "tracker:\n",
-            "  kind: x0x_crdt\n",
-            "  list_id: x0x-symphony\n",
-            "  group: private-project\n",
-        ),
-    );
-
-    let config = WorkflowConfig::from_markdown(&workflow)?;
-
-    assert_eq!(config.tracker.group.as_deref(), Some("private-project"));
+fn a_project_needs_a_group_unless_it_is_public() -> Result<(), Box<dyn Error>> {
+    let with = |lines: &str| {
+        let workflow =
+            workflow_missing("none").replace("  list_id: x0x-symphony\n  public: true\n", lines);
+        WorkflowConfig::from_markdown(&workflow).map(|config| config.tracker)
+    };
+    assert!(with("  list_id: a\n  public: true\n")?.public);
+    let grouped = with("  list_id: a\n  group: team\n")?;
+    assert_eq!(grouped.group.as_deref(), Some("team"));
+    assert!(!grouped.public);
+    for lines in [
+        "  list_id: a\n",
+        "  list_id: symphony2:a\n  public: false\n",
+    ] {
+        let Err(ConfigError::Invalid { problems }) = with(lines) else {
+            return Err("accepted".into());
+        };
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("tracker.group"), "{problems:?}");
+        assert!(problems[0].contains("tracker.public: true"), "{problems:?}");
+    }
+    assert!(with("  list_id: symphony2:a\n  group: team\n").is_err());
     Ok(())
 }
 
@@ -610,7 +618,7 @@ fn workflow_with_legacy_codex_block() -> String {
 fn workflow_missing(block: &str) -> String {
     let mut content = String::from("---\n");
     if block != "tracker" {
-        content.push_str("tracker:\n  kind: x0x_crdt\n  list_id: x0x-symphony\n");
+        content.push_str("tracker:\n  kind: x0x_crdt\n  list_id: x0x-symphony\n  public: true\n");
     }
     if block != "polling" {
         content.push_str("polling:\n  interval_ms: 1\n");
