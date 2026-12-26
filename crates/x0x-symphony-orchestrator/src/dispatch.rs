@@ -10,7 +10,7 @@
 //! and registers the claim as in-flight (done by [`Orchestrator::claim_next`]
 //! and the resume path). `run_claim` releases that slot on every exit path.
 
-use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{future::Future, path::Path, process::Stdio, sync::Arc, time::Duration};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tokio::process::Command;
@@ -151,6 +151,10 @@ pub enum Resolution {
     /// Graceful shutdown cancelled the run; the claim was released with
     /// `shutdown` and the workspace was preserved.
     ShutdownReleased,
+    /// The runner succeeded, but the claim had ended by then, for example
+    /// because another agent took over during an outage. Nothing was handed
+    /// off and the workspace was preserved.
+    ClaimLost,
 }
 
 /// Dispatch-gate decision before any workspace, hook, or runner work starts.
@@ -173,11 +177,20 @@ enum CryptoVerify {
     TransportError,
 }
 
-fn signing_error_is_transport(error: &SigningError) -> bool {
-    matches!(
-        error,
-        SigningError::Request { .. } | SigningError::Decode { .. } | SigningError::Http { .. }
-    )
+/// What a verification attempt says about a signature. That x0xd is away says
+/// nothing, so it is an error: dispatch must wait.
+fn crypto_verify(outcome: x0x_symphony_signing::Result<VerifyOutcome>) -> Result<CryptoVerify> {
+    let away = match outcome {
+        Ok(VerifyOutcome::Valid) => return Ok(CryptoVerify::Valid),
+        Ok(VerifyOutcome::Invalid(_reason)) => return Ok(CryptoVerify::Invalid),
+        Ok(VerifyOutcome::TransportError(reason)) => reason,
+        Err(error) if error.is_unavailable() => error.to_string(),
+        Err(
+            SigningError::Request { .. } | SigningError::Decode { .. } | SigningError::Http { .. },
+        ) => return Ok(CryptoVerify::TransportError),
+        Err(_) => return Ok(CryptoVerify::Invalid),
+    };
+    Err(Error::Core(SymphonyError::Unavailable(away)))
 }
 
 /// Carries a runner session through `select!` so shutdown can preempt it.
@@ -255,6 +268,14 @@ fn failed_attempt(issue: &Issue, proof: &ProofRun, error: &Error) -> Result<Atte
         status: TurnStatus::Failed,
         summary: Some(reason),
     }))
+}
+
+/// Whether the issue went to review with a handoff that is known to come from
+/// the owner of `claim`.
+fn was_handed_off_by(issue: &Issue, claim: &Claim) -> bool {
+    let handoff = issue.handoff.as_ref();
+    let signer = handoff.and_then(|handoff| handoff.signer_agent_id.as_deref());
+    issue.claim.is_none() && issue.state.as_str() == "review" && signer == Some(claim.by.as_str())
 }
 
 fn describe_hook_outcome(outcome: &HookOutcome) -> String {
@@ -584,20 +605,43 @@ where
     /// cancellation, so the slot is freed on **every** exit path, including the
     /// `?` error paths below.
     ///
+    /// While the tracker cannot be reached, a finished run waits to hand its
+    /// result over. One that has not started yet gives the claim back.
+    ///
     /// # Errors
     ///
     /// Returns [`Error`] when a tracker/workspace call fails for reasons
     /// other than the run itself failing.
     pub async fn run_claim(&self, claim: x0x_symphony_core::Claim) -> Result<Resolution> {
-        let mut guard = HeldClaim::new(self, &claim);
-        let issue = self.fetch_claim_issue(&claim).await?;
+        let result = self.work_on(&claim).await;
+        if let Err(error) = &result {
+            if error.is_unavailable() && !self.is_shutdown() {
+                self.give_back(&claim, error).await?;
+            }
+        }
+        result
+    }
+
+    /// Release `claim`, whose work has not started, because the tracker went
+    /// away.
+    pub(crate) async fn give_back(&self, claim: &Claim, error: &Error) -> Result<()> {
+        self.tracker_is_away(error);
+        let reason = ReleaseReason::new(ReleaseReasonCode::Other, error.to_string());
+        self.end_claim(claim, || self.tracker.release(claim, reason.clone()))
+            .await?;
+        Ok(())
+    }
+
+    async fn work_on(&self, claim: &Claim) -> Result<Resolution> {
+        let mut guard = HeldClaim::new(self, claim);
+        let issue = self.fetch_claim_issue(claim).await?;
         if let Some(resolution) = self
-            .dispatch_gate_resolution(&mut guard, &claim, &issue)
+            .dispatch_gate_resolution(&mut guard, claim, &issue)
             .await?
         {
             return Ok(resolution);
         }
-        self.spawn_claim_heartbeat(&mut guard, &claim, &issue);
+        self.spawn_claim_heartbeat(&mut guard, claim, &issue);
         let mut proof = ProofRun::start(
             &self.config.proofs_dir,
             &issue,
@@ -612,14 +656,14 @@ where
         if self
             .block_if_hook_failed(
                 &mut guard,
-                &claim,
+                claim,
                 &handle,
                 HookName::AfterCreate,
                 &mut proof,
             )
             .await?
         {
-            self.cleanup_if_terminal(&claim, &handle, "blocked", &mut proof)
+            self.cleanup_if_terminal(claim, &handle, "blocked", &mut proof)
                 .await?;
             proof.finish(1, self.clock.now())?;
             return Ok(Resolution::Blocked);
@@ -630,24 +674,24 @@ where
         loop {
             attempts += 1;
             if self
-                .block_if_hook_failed(&mut guard, &claim, &handle, HookName::BeforeRun, &mut proof)
+                .block_if_hook_failed(&mut guard, claim, &handle, HookName::BeforeRun, &mut proof)
                 .await?
             {
-                self.cleanup_if_terminal(&claim, &handle, "blocked", &mut proof)
+                self.cleanup_if_terminal(claim, &handle, "blocked", &mut proof)
                     .await?;
                 proof.finish(1, self.clock.now())?;
                 return Ok(Resolution::Blocked);
             }
 
             let outcome = match self
-                .run_attempt(&claim, &mut guard, &issue, &workspace_path, &mut proof)
+                .run_attempt(claim, &mut guard, &issue, &workspace_path, &mut proof)
                 .await?
             {
                 AttemptOutcome::ShutdownReleased => return Ok(Resolution::ShutdownReleased),
                 AttemptOutcome::Completed(outcome) => outcome,
             };
 
-            self.warn_after_run_hook_failure(&claim, &handle, &mut proof)
+            self.warn_after_run_hook_failure(claim, &handle, &mut proof)
                 .await;
             let (outcome, checks) = self.check_work(&issue, &workspace_path, outcome).await;
             let exit_code = turn_exit_code(&outcome.status, outcome.summary.as_deref());
@@ -656,8 +700,14 @@ where
                 TurnStatus::Succeeded => {
                     let handoff = self.build_success_handoff(&proof, attempts, &outcome, checks);
                     guard.cancel_heartbeat();
-                    self.tracker.handoff(&claim, handoff).await?;
-                    self.cleanup_if_terminal(&claim, &handle, "review", &mut proof)
+                    let ended = self
+                        .end_claim(claim, || self.tracker.handoff(claim, handoff.clone()))
+                        .await?;
+                    if ended.is_some_and(|issue| !was_handed_off_by(&issue, claim)) {
+                        proof.finish(exit_code, self.clock.now())?;
+                        return Ok(Resolution::ClaimLost);
+                    }
+                    self.cleanup_if_terminal(claim, &handle, "review", &mut proof)
                         .await?;
                     proof.finish(exit_code, self.clock.now())?;
                     return Ok(Resolution::Completed);
@@ -666,19 +716,13 @@ where
                     if attempts >= max_attempts =>
                 {
                     guard.cancel_heartbeat();
-                    self.tracker
-                        .block(
-                            &claim,
-                            ReleaseReason::new(
-                                ReleaseReasonCode::RetryExhausted,
-                                format!(
-                                    "runner '{}' failed after {attempts} attempt(s)",
-                                    self.runner.name()
-                                ),
-                            ),
-                        )
+                    let detail = format!(
+                        "runner '{}' failed after {attempts} attempt(s)",
+                        self.runner.name()
+                    );
+                    self.block(claim, ReleaseReasonCode::RetryExhausted, detail)
                         .await?;
-                    self.cleanup_if_terminal(&claim, &handle, "blocked", &mut proof)
+                    self.cleanup_if_terminal(claim, &handle, "blocked", &mut proof)
                         .await?;
                     proof.finish(exit_code, self.clock.now())?;
                     return Ok(Resolution::Blocked);
@@ -901,7 +945,7 @@ where
             }
             match self
                 .verify_approval_signature(signing_client.as_ref(), key_resolver.as_ref(), event)
-                .await
+                .await?
             {
                 CryptoVerify::Valid => kept.push(event.clone()),
                 CryptoVerify::Invalid => {
@@ -1049,35 +1093,26 @@ where
         signing_client: &dyn SigningClient,
         key_resolver: &dyn TrustedKeyResolver,
         event: &ApprovalEvent,
-    ) -> CryptoVerify {
+    ) -> Result<CryptoVerify> {
         let public_key = match key_resolver.resolve(event.approver_agent_id.as_str()).await {
             Ok(public_key) => public_key,
-            Err(source) if signing_error_is_transport(&source) => {
-                return CryptoVerify::TransportError;
-            }
-            Err(_source) => return CryptoVerify::Invalid,
+            Err(error) => return crypto_verify(Err(error)),
         };
         let payload = match event.signing_payload_bytes() {
             Ok(payload) => payload,
-            Err(_source) => return CryptoVerify::Invalid,
+            Err(_source) => return Ok(CryptoVerify::Invalid),
         };
         let Some(signature) = &event.signature else {
-            return CryptoVerify::Invalid;
+            return Ok(CryptoVerify::Invalid);
         };
         let signature_bytes = match BASE64.decode(&signature.signature_b64) {
             Ok(signature_bytes) => signature_bytes,
-            Err(_source) => return CryptoVerify::Invalid,
+            Err(_source) => return Ok(CryptoVerify::Invalid),
         };
-        match signing_client
+        let outcome = signing_client
             .verify(APPROVAL_CONTEXT, &payload, &signature_bytes, &public_key)
-            .await
-        {
-            Ok(VerifyOutcome::Valid) => CryptoVerify::Valid,
-            Ok(VerifyOutcome::Invalid(_reason)) => CryptoVerify::Invalid,
-            Ok(VerifyOutcome::TransportError(_reason)) => CryptoVerify::TransportError,
-            Err(source) if signing_error_is_transport(&source) => CryptoVerify::TransportError,
-            Err(_source) => CryptoVerify::Invalid,
-        }
+            .await;
+        crypto_verify(outcome)
     }
 
     /// Mint, sign, and durably store the consumption record for an approved
@@ -1100,6 +1135,7 @@ where
             .await
         {
             Ok(consumed) => consumed,
+            Err(error) if error.is_unavailable() => return Err(error),
             Err(error) => {
                 self.block_for_dispatch_refusal(
                     guard,
@@ -1138,7 +1174,7 @@ where
         for consumed in consumed_records {
             match self
                 .verify_consumed_signature(signing_client, key_resolver, consumed)
-                .await
+                .await?
             {
                 CryptoVerify::Valid => verified.push(consumed.clone()),
                 CryptoVerify::Invalid => {
@@ -1183,43 +1219,34 @@ where
         signing_client: &dyn SigningClient,
         key_resolver: &dyn TrustedKeyResolver,
         consumed: &ApprovalConsumed,
-    ) -> CryptoVerify {
+    ) -> Result<CryptoVerify> {
         if !consumed.signature_envelope_is_consistent() {
-            return CryptoVerify::Invalid;
+            return Ok(CryptoVerify::Invalid);
         }
         let public_key = match key_resolver
             .resolve(consumed.signature.signer_agent_id.as_str())
             .await
         {
             Ok(public_key) => public_key,
-            Err(source) if signing_error_is_transport(&source) => {
-                return CryptoVerify::TransportError;
-            }
-            Err(_source) => return CryptoVerify::Invalid,
+            Err(error) => return crypto_verify(Err(error)),
         };
         let payload = match consumed.signing_payload_bytes() {
             Ok(payload) => payload,
-            Err(_source) => return CryptoVerify::Invalid,
+            Err(_source) => return Ok(CryptoVerify::Invalid),
         };
         let signature_bytes = match BASE64.decode(&consumed.signature.signature_b64) {
             Ok(signature_bytes) => signature_bytes,
-            Err(_source) => return CryptoVerify::Invalid,
+            Err(_source) => return Ok(CryptoVerify::Invalid),
         };
-        match signing_client
+        let outcome = signing_client
             .verify(
                 APPROVAL_CONSUMED_CONTEXT,
                 &payload,
                 &signature_bytes,
                 &public_key,
             )
-            .await
-        {
-            Ok(VerifyOutcome::Valid) => CryptoVerify::Valid,
-            Ok(VerifyOutcome::Invalid(_reason)) => CryptoVerify::Invalid,
-            Ok(VerifyOutcome::TransportError(_reason)) => CryptoVerify::TransportError,
-            Err(source) if signing_error_is_transport(&source) => CryptoVerify::TransportError,
-            Err(_source) => CryptoVerify::Invalid,
-        }
+            .await;
+        crypto_verify(outcome)
     }
 
     /// Build and sign the approval-consumption record for this dispatch.
@@ -1267,9 +1294,12 @@ where
             .sign(APPROVAL_CONSUMED_CONTEXT, &payload)
             .await
             .map_err(|source| {
-                Error::Core(SymphonyError::Tracker(format!(
-                    "approval-consumption signing failed: {source}"
-                )))
+                let reason = format!("approval-consumption signing failed: {source}");
+                Error::Core(if source.is_unavailable() {
+                    SymphonyError::Unavailable(reason)
+                } else {
+                    SymphonyError::Tracker(reason)
+                })
             })?;
         if response.algorithm != SIGN_ALGORITHM {
             return Err(Error::Core(SymphonyError::Tracker(format!(
@@ -1312,10 +1342,47 @@ where
             detail = detail.as_str(),
             "network-sourced issue refused by dispatch gate"
         );
-        self.tracker
-            .block(claim, ReleaseReason::new(code, detail))
+        self.block(claim, code, detail).await
+    }
+
+    async fn block(&self, claim: &Claim, code: ReleaseReasonCode, detail: String) -> Result<()> {
+        let reason = ReleaseReason::new(code, detail);
+        self.end_claim(claim, || self.tracker.block(claim, reason.clone()))
             .await?;
         Ok(())
+    }
+
+    /// Make the change that ends `claim`. While the tracker cannot be reached,
+    /// wait for it, or for shutdown.
+    ///
+    /// Returns the issue instead if the claim had already ended. An earlier try
+    /// may have worked although its answer was lost, or another agent may have
+    /// taken over in the meantime.
+    async fn end_claim<F>(&self, claim: &Claim, change: impl Fn() -> F) -> Result<Option<Issue>>
+    where
+        F: Future<Output = x0x_symphony_core::Result<()>>,
+    {
+        loop {
+            let Err(refusal) = change().await else {
+                return Ok(None);
+            };
+            let mut error = Error::from(refusal);
+            if !error.is_unavailable() {
+                match self.fetch_claim_issue(claim).await {
+                    Err(source) if source.is_unavailable() => error = source,
+                    Ok(issue) if issue.claim.as_ref().is_none_or(|now| now.by != claim.by) => {
+                        warn!(issue_id = %issue.id, %error, "this agent does not hold the claim");
+                        return Ok(Some(issue));
+                    }
+                    _ => return Err(error),
+                }
+            }
+            if self.is_shutdown() {
+                return Err(error);
+            }
+            self.tracker_is_away(&error);
+            self.pause().await;
+        }
     }
 
     /// Run the checks on finished work. Work that could not be checked safely
@@ -1502,16 +1569,8 @@ where
         detail: String,
     ) -> Result<()> {
         guard.cancel_heartbeat();
-        self.tracker
-            .block(
-                claim,
-                ReleaseReason::new(
-                    ReleaseReasonCode::Other,
-                    format!("{phase_name} hook failed: {detail}"),
-                ),
-            )
-            .await?;
-        Ok(())
+        let detail = format!("{phase_name} hook failed: {detail}");
+        self.block(claim, ReleaseReasonCode::Other, detail).await
     }
 
     async fn warn_after_run_hook_failure(

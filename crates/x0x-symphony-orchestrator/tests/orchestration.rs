@@ -1969,7 +1969,8 @@ async fn forged_envelope_does_not_execute() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn verify_transport_error_fails_closed() -> Result<(), Box<dyn Error>> {
+async fn an_approval_that_cannot_be_verified_yet_is_tried_again_later() -> Result<(), Box<dyn Error>>
+{
     let issue = network_issue("XSY-CRYPTO-TRANSPORT", &["feature"], "trusted-signer")?;
     let approval = crypto_approval_event(
         &issue,
@@ -1998,27 +1999,26 @@ async fn verify_transport_error_fails_closed() -> Result<(), Box<dyn Error>> {
     let signing_client: Arc<dyn SigningClient> = crypto.clone();
     let key_resolver: Arc<dyn TrustedKeyResolver> = crypto.clone();
 
-    let (resolution, spy, tracker, _trust) = run_spy_dispatch_with_crypto(
-        issue,
+    let tracker = Arc::new(StubTracker::with(vec![issue]));
+    lock(&tracker.approvals)?.events = vec![approval];
+
+    let dispatch = run_spy_dispatch_with_tracker_and_signing(
+        tracker.clone(),
         config,
         trust,
-        ApprovalState {
-            events: vec![approval],
-            consumed: Vec::new(),
-        },
-        signing_client,
-        key_resolver,
+        Some(signing_client),
+        Some(key_resolver),
     )
-    .await?;
+    .await;
 
-    assert_eq!(resolution, Some(Resolution::PendingApproval));
-    assert_no_execution_calls(&spy);
+    let Err(error) = dispatch else {
+        return Err("the approval was not verified".into());
+    };
+    let error = error.downcast::<x0x_symphony_orchestrator::Error>()?;
+    assert!(error.is_unavailable());
     assert_consumed_count(&tracker, 0);
-    assert_blocked_with_code(
-        &tracker,
-        "XSY-CRYPTO-TRANSPORT",
-        &ReleaseReasonCode::VerifyTransportError,
-    )?;
+    let (_, code) = lock(&tracker.releases)?[0].clone();
+    assert_eq!(code, ReleaseReasonCode::Other, "the claim is given back");
     assert_eq!(crypto.verify_calls().len(), 1);
     Ok(())
 }

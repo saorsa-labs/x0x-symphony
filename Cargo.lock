@@ -2606,6 +2606,7 @@ dependencies = [
  "base64",
  "reqwest",
  "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "x0x-symphony-core",

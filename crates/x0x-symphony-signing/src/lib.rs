@@ -78,7 +78,8 @@ pub enum VerifyOutcome {
     Valid,
     /// The signature or envelope is invalid and the record should be ignored.
     Invalid(String),
-    /// Verification could not be completed because x0xd transport failed.
+    /// Verification could not be completed because x0xd was unavailable. The
+    /// same request may succeed later.
     TransportError(String),
 }
 
@@ -180,12 +181,37 @@ pub enum SigningError {
 }
 
 impl SigningError {
-    pub(crate) const fn is_verify_transport(&self) -> bool {
-        matches!(
-            self,
-            Self::Request { .. } | Self::Decode { .. } | Self::Http { .. }
-        )
+    /// Whether x0xd could not be reached or was not ready, so that the same
+    /// request may succeed later.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Request { source, .. } => !source.is_builder(),
+            Self::Decode { source, .. } => was_cut_short(source),
+            Self::Http { status, .. } => status_means_later(*status),
+            _ => false,
+        }
     }
+}
+
+/// Whether a reply that could not be decoded ended too early, rather than being
+/// something that is not understood.
+#[must_use]
+pub fn was_cut_short(error: &reqwest::Error) -> bool {
+    !std::error::Error::source(error).is_some_and(<dyn std::error::Error>::is::<serde_json::Error>)
+}
+
+/// Whether an HTTP status says to try again later. A 500 does not: x0xd uses it
+/// for changes that it refuses, such as completing a task twice.
+#[must_use]
+pub const fn status_means_later(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 /// HTTP client for x0xd's external signing endpoints.
@@ -387,7 +413,12 @@ impl SigningClient for X0xdClient {
                     ))
                 }
             }
-            Err(error) if error.is_verify_transport() => {
+            // x0xd refuses malformed signatures and keys instead of answering
+            // that they are not valid.
+            Err(SigningError::Http { status, body }) if status == StatusCode::BAD_REQUEST => {
+                Ok(VerifyOutcome::Invalid(body))
+            }
+            Err(error) if error.is_unavailable() => {
                 Ok(VerifyOutcome::TransportError(error.to_string()))
             }
             Err(error) => Err(error),

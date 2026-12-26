@@ -71,6 +71,7 @@ use std::{
 };
 
 use tokio::sync::{broadcast, Notify};
+use tracing::{error, info};
 use x0x_symphony_core::{
     AgentId, Claim, Issue, IssueId, IssueState, LifecycleHooks, PollContext, ReleaseReason,
     ReleaseReasonCode, Runner, ShardRole, Tracker, Workspace,
@@ -108,6 +109,7 @@ pub struct Orchestrator<T, R, W> {
     state: Mutex<State>,
     shutdown_notify: Notify,
     shutdown_flag: AtomicBool,
+    tracker_away: AtomicBool,
 }
 
 const DEFAULT_PROOF_RETENTION_DAYS: u32 = 30;
@@ -447,6 +449,7 @@ impl<T, R, W> Orchestrator<T, R, W> {
             }),
             shutdown_notify: Notify::new(),
             shutdown_flag: AtomicBool::new(false),
+            tracker_away: AtomicBool::new(false),
         }
     }
 
@@ -596,12 +599,23 @@ where
                     }
                     return Ok(Some(claim));
                 }
-                Err(_claim_failed) => {
-                    // Someone else claimed it between poll and claim; release
-                    // the slot and try the next candidate.
+                Err(error) => {
                     if let Ok(mut state) = self.state.lock() {
                         state.budget.release(&issue.state);
                     }
+                    if error.is_unavailable() {
+                        // The claim may have been made although its answer was lost.
+                        let claim = Claim::new(
+                            Some(issue.id.clone()),
+                            self.config.agent_id.clone(),
+                            self.clock.now().to_rfc3339(),
+                            ShardRole::ManualM1,
+                        );
+                        self.give_back(&claim, &error).await?;
+                        return Err(error);
+                    }
+                    // Someone else claimed it between poll and claim; try the
+                    // next candidate.
                 }
             }
         }
@@ -781,31 +795,65 @@ where
     /// Reconciles once at startup, then repeatedly claims and runs issues while
     /// spawning a heartbeat task for held claims, until shutdown is requested.
     /// On shutdown it stops claiming and lets in-flight runs release cleanly.
+    /// While the tracker cannot be reached it waits.
     ///
     /// # Errors
-    /// Propagates the first tracker, workspace or proof error. A runner error
-    /// only fails the issue it happened on.
+    /// Propagates the first workspace or proof error, and the first tracker
+    /// error that waiting would not solve. A runner error only fails the issue
+    /// it happened on.
     pub async fn run(&self) -> Result<()> {
-        let _ = self.reconcile().await;
+        let mut reconciled = false;
         loop {
             if self.is_shutdown() {
                 self.shutdown().await;
                 return Ok(());
             }
-            while let Some(claim) = self.claim_next().await? {
-                // Run claimed work to completion. A production daemon would spawn
-                // these concurrently up to the budget; for M1 a bounded sequential
-                // drain keeps the claim lifecycle straightforward and testable.
-                self.run_claim(claim).await?;
-            }
-            tokio::select! {
-                biased;
-                () = self.shutdown_signaled() => {
-                    self.shutdown().await;
-                    return Ok(());
+            if !reconciled {
+                match self.reconcile().await {
+                    Err(error) if error.is_unavailable() => {
+                        self.tracker_is_away(&error);
+                        self.pause().await;
+                        continue;
+                    }
+                    _ => reconciled = true,
                 }
-                () = tokio::time::sleep(self.config.polling_interval) => {}
             }
+            // Run claimed work to completion. A production daemon would spawn
+            // these concurrently up to the budget; for M1 a bounded sequential
+            // drain keeps the claim lifecycle straightforward and testable.
+            match self.run_once().await {
+                Ok(Some(_)) => {
+                    self.tracker_is_back();
+                    continue;
+                }
+                Ok(None) => self.tracker_is_back(),
+                Err(error) if error.is_unavailable() => self.tracker_is_away(&error),
+                Err(error) => return Err(error),
+            }
+            self.pause().await;
+        }
+    }
+
+    /// Wait until it is time to ask the tracker again, or for shutdown.
+    async fn pause(&self) {
+        tokio::select! {
+            biased;
+            () = self.shutdown_signaled() => {}
+            () = tokio::time::sleep(self.config.polling_interval) => {}
+        }
+    }
+
+    /// Say once that the tracker cannot be reached, however long it takes. An
+    /// error, because the daemon prints nothing less by default.
+    fn tracker_is_away(&self, error: &Error) {
+        if !self.tracker_away.swap(true, Ordering::AcqRel) {
+            error!(%error, "the tracker cannot be reached; waiting for it");
+        }
+    }
+
+    fn tracker_is_back(&self) {
+        if self.tracker_away.swap(false, Ordering::AcqRel) {
+            info!("the tracker can be reached again");
         }
     }
 }

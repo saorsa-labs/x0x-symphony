@@ -22,7 +22,8 @@
 //! `v2_store_policy` setting; the default is [`StorePolicyMode::AppendOnly`],
 //! and creation FAILS LOUDLY when the daemon does not honor the policy.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use reqwest::StatusCode;
@@ -251,6 +252,20 @@ pub enum V2StoreError {
     Refused(#[from] super::fold::ListRefusal),
 }
 
+impl V2StoreError {
+    /// Whether the same request may succeed later without anything else changing.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Client(source) => source.is_unavailable(),
+            Self::Signing(source) => source.is_unavailable(),
+            // After a restart x0xd answers before it has restored its stores.
+            Self::NotFound { .. } => true,
+            _ => false,
+        }
+    }
+}
+
 /// The local author's bound event store for one list.
 #[derive(Clone, Debug)]
 pub struct OwnEventStore {
@@ -275,6 +290,8 @@ pub struct V2StoreManager {
     signer: Arc<dyn SigningClient>,
     mode: StorePolicyMode,
     limits: FoldLimits,
+    /// Topics of the event stores that have been read.
+    seen: Mutex<BTreeSet<String>>,
 }
 
 impl V2StoreManager {
@@ -290,7 +307,12 @@ impl V2StoreManager {
             signer,
             mode,
             limits: FoldLimits::default(),
+            seen: Mutex::default(),
         }
+    }
+
+    fn seen(&self) -> MutexGuard<'_, BTreeSet<String>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Override the fold/read resource budgets (fail-closed on violation).
@@ -824,6 +846,7 @@ impl V2StoreManager {
                 value: value.value,
             });
         }
+        self.seen().insert(topic);
         Ok(AuthorStream {
             owner: author_agent_id.to_owned(),
             card_self,
@@ -883,9 +906,12 @@ impl V2StoreManager {
                 continue;
             }
             // A member store we cannot read yet (not joined / no data) must
-            // not fail the whole list read.
+            // not fail the whole list read. One that was there before is still
+            // being restored: without it, claims would seem to be gone.
+            let seen = self.seen().contains(&event_store_topic(list_uuid, &member));
             match self.read_author_stream(list_uuid, &member).await {
                 Ok(stream) => streams.push(stream),
+                Err(error) if seen => return Err(error),
                 Err(V2StoreError::Client(ClientError::Http { status, .. }))
                     if status == StatusCode::NOT_FOUND =>
                 {

@@ -67,6 +67,30 @@ pub enum ClientError {
     },
 }
 
+impl ClientError {
+    /// Whether x0xd could not be reached or was not ready, so that the same
+    /// request may succeed later.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Request { source, .. } => !source.is_builder(),
+            Self::Decode { source, .. } => x0x_symphony_signing::was_cut_short(source),
+            Self::Http { status, body } => {
+                x0x_symphony_signing::status_means_later(*status) || is_not_restored(*status, body)
+            }
+            Self::BuildClient { .. } | Self::Base64 { .. } => false,
+        }
+    }
+}
+
+/// Whether x0xd does not have the whole store or list. After a restart it
+/// answers before it has restored them, and must not be taken to say that a
+/// record in them does not exist.
+fn is_not_restored(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::NOT_FOUND
+        && (body.contains("store not found") || body.contains("task list not found"))
+}
+
 /// x0xd `TaskList` entry returned by `GET /task-lists`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TaskListEntry {
@@ -626,10 +650,14 @@ impl X0xdApi for X0xdClient {
                 url: url.clone(),
                 source,
             })?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        let decoded: GetValueResponse = decode_response(response, &url).await?;
+        let decoded: GetValueResponse = match decode_response(response, &url).await {
+            Err(ClientError::Http { status, body })
+                if status == StatusCode::NOT_FOUND && !is_not_restored(status, &body) =>
+            {
+                return Ok(None);
+            }
+            other => other?,
+        };
         let value = BASE64
             .decode(decoded.value)
             .map_err(|source| ClientError::Base64 {
@@ -834,6 +862,8 @@ fn parse_sse_event_type(bytes: &[u8]) -> Option<String> {
 mod tests {
     use super::*;
 
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
     #[test]
     fn task_action_spelling_matches_x0xd() {
         assert_eq!(TaskAction::Claim.as_str(), "claim");
@@ -846,5 +876,53 @@ mod tests {
             parse_sse_event_type(b"event: message\ndata: {}\n\n").as_deref(),
             Some("message")
         );
+    }
+
+    /// The error for reading a record from an x0xd that sends `reply`, or
+    /// `None` when it says that there is no such record.
+    async fn error_after(reply: &'static str) -> TestResult<Option<ClientError>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = X0xdClient::with_token(&format!("http://{}", listener.local_addr()?), None)?;
+        let answer = async {
+            let (mut stream, _) = listener.accept().await?;
+            let _ = stream.read(&mut [0; 1024]).await?;
+            stream.write_all(reply.as_bytes()).await
+        };
+        let (value, sent) = tokio::join!(client.get_kv("store", "key"), answer);
+        sent?;
+        Ok(match value {
+            Ok(value) => {
+                assert_eq!(value, None);
+                None
+            }
+            Err(error) => Some(error),
+        })
+    }
+
+    #[tokio::test]
+    async fn only_an_x0xd_that_is_away_or_not_ready_is_unavailable() -> TestResult {
+        for reply in [
+            "",
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n",
+            // After a restart, before the stores are back.
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 27\r\n\r\n{\"error\":\"store not found\"}",
+            "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\n{\"key\":",
+        ] {
+            let error = error_after(reply).await?;
+            assert!(error.is_some_and(|e| e.is_unavailable()), "{reply}");
+        }
+        for reply in [
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}",
+        ] {
+            let error = error_after(reply).await?;
+            assert!(error.is_some_and(|e| !e.is_unavailable()), "{reply}");
+        }
+        let no_such_key =
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 25\r\n\r\n{\"error\":\"key not found\"}";
+        assert!(error_after(no_such_key).await?.is_none());
+        Ok(())
     }
 }

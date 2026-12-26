@@ -6,6 +6,7 @@ use thiserror::Error;
 use x0x_symphony_core::SymphonyError;
 
 use crate::trust_gate::TrustLevelParseError;
+use x0x_symphony_signing::{status_means_later, was_cut_short};
 
 /// Result alias for orchestrator operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -116,4 +117,33 @@ pub enum Error {
         /// Join failure message.
         message: String,
     },
+}
+
+impl Error {
+    /// Whether the tracker or x0xd could not be reached, so that waiting may help.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Core(source) => source.is_unavailable(),
+            Self::TrustRequest { source, .. } => !source.is_builder(),
+            Self::TrustDecode { source, .. } => was_cut_short(source),
+            Self::TrustHttp { status, .. } => status_means_later(*status),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::trust_gate::{TrustClient, X0xdTrustClient};
+
+    #[tokio::test]
+    async fn a_trust_lookup_can_wait_for_x0xd() -> Result<(), Box<dyn std::error::Error>> {
+        // Nothing listens on this port any more.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let trust = X0xdTrustClient::with_token(&format!("http://{closed}"), None)?;
+        let lookup = trust.trust_level("someone").await;
+        assert!(lookup.is_err_and(|error| error.is_unavailable()));
+        Ok(())
+    }
 }

@@ -1441,3 +1441,24 @@ async fn read_budget_violation_refuses_the_read() -> TestResult {
     );
     Ok(())
 }
+
+/// After a restart x0xd answers before it has restored its stores. A store that
+/// was there before must not look like a member without claims.
+#[tokio::test]
+async fn a_store_that_x0xd_has_not_restored_yet_is_unavailable() -> TestResult {
+    let peer = Author::generate()?;
+    let world = V2World::new("wpb2-restart", &[&peer]).await?;
+    let tracker: &dyn Tracker = &world.tracker;
+    let issue = tracker.create_issue(draft("kept", "spec")).await?;
+    let ids = std::slice::from_ref(&issue.id);
+
+    for author in [&world.me.id, &peer.id] {
+        let topic = event_store_topic(&world.list_uuid, author);
+        world.daemon.anchors.lock().await.remove(&topic);
+        let fetched = tracker.fetch_by_ids(ids).await;
+        assert!(fetched.is_err_and(|error| error.is_unavailable()));
+        world.daemon.anchor(&topic, author, "append_only").await;
+        assert_eq!(tracker.fetch_by_ids(ids).await?.len(), 1);
+    }
+    Ok(())
+}

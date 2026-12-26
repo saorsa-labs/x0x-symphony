@@ -59,7 +59,7 @@ use x0x_symphony_core::{
     SIGN_ALGORITHM, WORKER_CARD_CONTEXT, WORKER_CARD_SCHEMA_VERSION,
 };
 use x0x_symphony_signing::{
-    SignResponse, SigningClient, SigningPolicy, TrustedKeyResolver, VerifyOutcome,
+    SignResponse, SigningClient, SigningError, SigningPolicy, TrustedKeyResolver, VerifyOutcome,
 };
 
 use crate::{
@@ -127,18 +127,68 @@ pub enum TrackerError {
     #[error("signing error: {0}")]
     Signing(String),
 
+    /// x0xd could not be reached to sign something or to look up a key.
+    #[error("signing is unavailable: {0}")]
+    SigningUnavailable(String),
+
     /// Signature validity is unknown because verification transport failed.
     #[error("signature verification transport error: {reason}")]
     VerifyTransport {
         /// Verification dependency or transport failure.
         reason: String,
     },
+
+    /// x0xd answered, but would not say whether a signature is valid.
+    #[error("x0xd did not verify a signature: {0}")]
+    VerifyRefused(String),
+}
+
+impl From<SigningError> for TrackerError {
+    fn from(error: SigningError) -> Self {
+        if error.is_unavailable() {
+            Self::SigningUnavailable(error.to_string())
+        } else {
+            Self::Signing(error.to_string())
+        }
+    }
+}
+
+/// An error while checking a signature. It only counts against the signature
+/// if x0xd was not what failed.
+fn verify_error(error: SigningError) -> TrackerError {
+    match error {
+        SigningError::Request { .. } | SigningError::Decode { .. } | SigningError::Http { .. }
+            if !error.is_unavailable() =>
+        {
+            TrackerError::VerifyRefused(error.to_string())
+        }
+        other => other.into(),
+    }
+}
+
+impl TrackerError {
+    /// Whether the same request may succeed later without anything else changing.
+    #[must_use]
+    pub fn is_unavailable(&self) -> bool {
+        match self {
+            Self::Client(source) => source.is_unavailable(),
+            Self::Core(source) => source.is_unavailable(),
+            Self::SigningUnavailable(_) | Self::VerifyTransport { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this says nothing about the signature that was being checked.
+    fn is_inconclusive(&self) -> bool {
+        self.is_unavailable() || matches!(self, Self::VerifyRefused(_))
+    }
 }
 
 impl From<TrackerError> for SymphonyError {
     fn from(error: TrackerError) -> Self {
         match error {
             TrackerError::Core(source) => source,
+            other if other.is_unavailable() => Self::Unavailable(other.to_string()),
             other => Self::Tracker(other.to_string()),
         }
     }
@@ -647,6 +697,7 @@ impl X0xCrdtTracker {
         let scope = self.resource_scope().await?;
         let tasks = match self.client.list_tasks(&scope.list_id).await {
             Ok(tasks) => tasks,
+            Err(error) if error.is_unavailable() => return Err(error.into()),
             Err(ClientError::Http { status, body })
                 if scope.group_scoped
                     && (status == StatusCode::FORBIDDEN || status == StatusCode::NOT_FOUND) =>
@@ -774,6 +825,31 @@ impl X0xCrdtTracker {
             .put_kv(&scope.store_id, &key, &encoded, SYMPHONY_JSON_CONTENT_TYPE)
             .await?;
         Ok(())
+    }
+
+    /// Complete the task, unless an earlier handoff already did before x0xd
+    /// went away. x0xd refuses to complete a task twice.
+    async fn complete_task(&self, id: &IssueId) -> Result<()> {
+        let scope = self.resource_scope().await?;
+        let Err(error) = self
+            .client
+            .update_task(&scope.list_id, id.as_str(), TaskAction::Complete)
+            .await
+        else {
+            return Ok(());
+        };
+        if error.is_unavailable() {
+            return Err(error.into());
+        }
+        let tasks = self.client.list_tasks(&scope.list_id).await?;
+        if tasks
+            .iter()
+            .any(|task| task.id == id.as_str() && task.state.starts_with("done"))
+        {
+            Ok(())
+        } else {
+            Err(error.into())
+        }
     }
 
     async fn fetch_issue(&self, id: &IssueId) -> Result<Issue> {
@@ -953,12 +1029,7 @@ impl X0xCrdtTracker {
 
     async fn sign_claim(&self, mut claim: Claim) -> Result<Claim> {
         let payload = claim.signing_payload_bytes().map_err(TrackerError::from)?;
-        let response = self
-            .signing
-            .client()?
-            .sign(CLAIM_CONTEXT, &payload)
-            .await
-            .map_err(signing_error)?;
+        let response = self.signing.client()?.sign(CLAIM_CONTEXT, &payload).await?;
         let envelope = envelope_from_sign_response(response, CLAIM_CONTEXT, &payload, &claim.by)?;
         claim.signature = Some(envelope);
         Ok(claim)
@@ -972,8 +1043,7 @@ impl X0xCrdtTracker {
             .signing
             .client()?
             .sign(HANDOFF_CONTEXT, &payload)
-            .await
-            .map_err(signing_error)?;
+            .await?;
         let envelope = envelope_from_sign_response(response, HANDOFF_CONTEXT, &payload, signer)?;
         handoff.signature = Some(envelope);
         Ok(handoff)
@@ -990,8 +1060,7 @@ impl X0xCrdtTracker {
             .signing
             .client()?
             .sign(ISSUE_PROVENANCE_CONTEXT, &payload)
-            .await
-            .map_err(signing_error)?;
+            .await?;
         let envelope = envelope_from_sign_response(
             response,
             ISSUE_PROVENANCE_CONTEXT,
@@ -1011,11 +1080,7 @@ impl X0xCrdtTracker {
             if let Some(claim) = issue.claim.clone() {
                 match self.verify_claim(&issue, &claim).await {
                     Ok(()) => {}
-                    Err(TrackerError::VerifyTransport { reason }) => {
-                        return Err(TrackerError::VerifyTransport {
-                            reason: format!("issue {}: {reason}", issue.id),
-                        });
-                    }
+                    Err(error) if error.is_inconclusive() => return Err(error),
                     Err(error) => {
                         let reason = error.to_string();
                         warn!(
@@ -1031,11 +1096,7 @@ impl X0xCrdtTracker {
             let handoff_ok = if let Some(handoff) = &issue.handoff {
                 match self.verify_handoff(&issue, handoff).await {
                     Ok(()) => true,
-                    Err(TrackerError::VerifyTransport { reason }) => {
-                        return Err(TrackerError::VerifyTransport {
-                            reason: format!("issue {}: {reason}", issue.id),
-                        });
-                    }
+                    Err(error) if error.is_inconclusive() => return Err(error),
                     Err(error) => {
                         warn!(issue_id = %issue.id, error = %error, "dropping issue with invalid handoff signature");
                         false
@@ -1050,11 +1111,7 @@ impl X0xCrdtTracker {
                         issue.signature_provenance = Some(SignatureProvenance::verified(signer));
                     }
                     Ok(None) => {}
-                    Err(TrackerError::VerifyTransport { reason }) => {
-                        return Err(TrackerError::VerifyTransport {
-                            reason: format!("issue {}: {reason}", issue.id),
-                        });
-                    }
+                    Err(error) if error.is_inconclusive() => return Err(error),
                     Err(error) => {
                         warn!(
                             issue_id = %issue.id,
@@ -1171,7 +1228,7 @@ impl X0xCrdtTracker {
             .resolver()?
             .resolve(&envelope.signer_agent_id)
             .await
-            .map_err(signing_error)?;
+            .map_err(verify_error)?;
         if envelope_key != trusted_key {
             return Err(TrackerError::Signing(format!(
                 "envelope public key does not belong to signer {}",
@@ -1197,7 +1254,7 @@ impl X0xCrdtTracker {
             .client()?
             .verify(target_context, payload, &signature, &envelope_key)
             .await
-            .map_err(signing_error)?;
+            .map_err(verify_error)?;
         if !matches!(outcome, VerifyOutcome::TransportError(_)) {
             self.cache_verify_outcome(cache_key, outcome.clone());
         }
@@ -1374,12 +1431,7 @@ impl Tracker for X0xCrdtTracker {
         self.put_handoff_blob(id.as_str(), &HandoffBlob::new(prepared, now_utc()))
             .await
             .map_err(SymphonyError::from)?;
-        let scope = self.resource_scope().await.map_err(SymphonyError::from)?;
-        self.client
-            .update_task(&scope.list_id, id.as_str(), TaskAction::Complete)
-            .await
-            .map_err(TrackerError::from)
-            .map_err(SymphonyError::from)?;
+        self.complete_task(&id).await.map_err(SymphonyError::from)?;
         self.put_claim_blob(id.as_str(), &ClaimBlob::completed(claim.clone(), now_utc()))
             .await
             .map_err(SymphonyError::from)
@@ -1598,10 +1650,6 @@ fn envelope_from_sign_response(
     ))
 }
 
-fn signing_error(error: impl std::fmt::Display) -> TrackerError {
-    TrackerError::Signing(error.to_string())
-}
-
 fn draft_priority_as_u8(priority: Option<i32>) -> Result<Option<u8>> {
     priority
         .map(|value| {
@@ -1707,6 +1755,8 @@ mod tests {
         joins: Vec<String>,
         list_task_calls: Vec<String>,
         hidden_list_ids: Vec<String>,
+        /// Body of the 404 that `list_tasks` returns, if any.
+        list_tasks_404: Option<&'static str>,
         /// When true, `list_task_lists`/`list_kv_stores` return empty to
         /// simulate missing surfaces.
         surfaces_missing: bool,
@@ -1716,6 +1766,9 @@ mod tests {
         created_stores: Vec<String>,
         /// When true, `put_kv` returns a synthetic HTTP 500.
         put_kv_failing: bool,
+        /// The next write of a claim record is refused, as if x0xd had just
+        /// gone away.
+        away_at_next_claim: bool,
     }
 
     impl MockApi {
@@ -1917,6 +1970,12 @@ mod tests {
         async fn list_tasks(&self, list_id: &str) -> client::Result<Vec<TaskEntry>> {
             let mut state = self.state.lock().await;
             state.list_task_calls.push(list_id.to_owned());
+            if let Some(body) = state.list_tasks_404 {
+                return Err(ClientError::Http {
+                    status: StatusCode::NOT_FOUND,
+                    body: body.to_owned(),
+                });
+            }
             if state.hidden_list_ids.iter().any(|hidden| hidden == list_id) {
                 return Err(ClientError::Http {
                     status: StatusCode::NOT_FOUND,
@@ -1949,6 +2008,13 @@ mod tests {
             state
                 .actions
                 .push((list_id.to_owned(), task_id.to_owned(), action));
+            let done = |task: &TaskEntry| task.id == task_id && task.state.starts_with("done");
+            if state.tasks.iter().any(done) {
+                return Err(ClientError::Http {
+                    status: StatusCode::INTERNAL_SERVER_ERROR,
+                    body: "invalid state transition".to_owned(),
+                });
+            }
             for task in &mut state.tasks {
                 if task.id == task_id {
                     match action {
@@ -2016,6 +2082,12 @@ mod tests {
                 return Err(ClientError::Http {
                     status: StatusCode::INTERNAL_SERVER_ERROR,
                     body: "store not found".to_owned(),
+                });
+            }
+            if key.starts_with("claim-") && std::mem::take(&mut state.away_at_next_claim) {
+                return Err(ClientError::Http {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    body: String::new(),
                 });
             }
             state
@@ -2473,6 +2545,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_group_list_that_x0xd_has_not_restored_yet_is_not_empty() -> TestResult {
+        let api = MockApi::with_tasks(vec![task(ISSUE_A, "grouped", "empty", 3)]).await;
+        api.add_group("group-a", "team").await;
+        api.state.lock().await.list_tasks_404 = Some("task list not found");
+        let tracker = grouped_tracker(api, "team")?;
+
+        let fetched = tracker.fetch_by_ids(&[IssueId::new(ISSUE_A)?]).await;
+
+        assert!(fetched.is_err_and(|error| error.is_unavailable()));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn claim_patches_task_and_writes_active_claim_blob() -> TestResult {
         let api = MockApi::with_tasks(vec![task(ISSUE_A, "claim", "empty", 3)]).await;
         let tracker = tracker(api.clone())?;
@@ -2546,6 +2631,24 @@ mod tests {
         assert_eq!(fetched[0].state, IssueState::new("review")?);
         assert!(fetched[0].claim.is_none());
         assert!(fetched[0].handoff.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_handoff_that_x0xd_cut_short_can_be_finished() -> TestResult {
+        let api = MockApi::with_tasks(vec![task(ISSUE_A, "handoff", "claimed:agent-a", 3)]).await;
+        let claim = claim_for(ISSUE_A, AGENT_A)?;
+        api.seed_claim(ISSUE_A, claim.clone()).await?;
+        let tracker = tracker(api.clone())?;
+        api.state.lock().await.away_at_next_claim = true;
+
+        // The task is complete, but the claim is still active.
+        let cut_short = tracker.handoff(&claim, Handoff::new("ready")).await;
+        assert!(cut_short.is_err_and(|error| error.is_unavailable()));
+        tracker.handoff(&claim, Handoff::new("ready")).await?;
+
+        let blob = api.claim_blob(ISSUE_A).await?;
+        assert_eq!(blob.status, ClaimBlobStatus::Completed);
         Ok(())
     }
 
@@ -2942,6 +3045,29 @@ mod tests {
         assert_eq!(fetched[0].state, IssueState::new("in_progress")?);
         assert!(fetched[0].claim.is_some());
         assert!(fetched[0].verification_notices.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_claim_is_not_stripped_because_x0xd_is_away() -> TestResult {
+        let public_key = b"trusted-key".to_vec();
+        let api = MockApi::with_tasks(vec![task(ISSUE_A, "signed", "claimed:agent-a", 3)]).await;
+        api.seed_claim(ISSUE_A, signed_claim_for(ISSUE_A, AGENT_A, &public_key)?)
+            .await?;
+        let signing = Arc::new(MockSigning {
+            verify_outcome: VerifyOutcome::Valid,
+            public_key,
+        });
+        // Nothing listens on the discard port, so the key cannot be looked up.
+        let resolver = x0x_symphony_signing::X0xdClient::with_token("http://127.0.0.1:9", None)?;
+        let tracker = X0xCrdtTracker::builder("mock://x0xd", "list-a", AgentId::new(AGENT_A)?)
+            .client(api)
+            .required_signing(signing, Arc::new(resolver))
+            .build()?;
+
+        let fetched = tracker.fetch_by_ids(&[IssueId::new(ISSUE_A)?]).await;
+
+        assert!(fetched.is_err_and(|error| error.is_unavailable()));
         Ok(())
     }
 

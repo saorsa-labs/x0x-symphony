@@ -52,7 +52,12 @@ fn terr(msg: impl Into<String>) -> SymphonyError {
 }
 
 fn store_err(e: &V2StoreError) -> SymphonyError {
-    SymphonyError::Tracker(format!("v2 store: {e}"))
+    let message = format!("v2 store: {e}");
+    if e.is_unavailable() {
+        SymphonyError::Unavailable(message)
+    } else {
+        SymphonyError::Tracker(message)
+    }
 }
 
 fn now_utc() -> String {
