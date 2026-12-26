@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports whether everything is gone. Agents are defined by the machine's owner
   in `agents.yaml`; a workflow can only name one. When a turn fails because the
   model does not exist, the result says so and names those on offer. See ADR-0007.
+- Claude Code (`claude`) and Antigravity (`agy`) as built-in agents, with an API
+  key that stays outside the sandbox (`sign_in: from: file`). `agy` needs the
+  owner's yes first, because it only starts if it may open a port.
+- The agent runner's gateway speaks the Anthropic and Gemini APIs (`model.api`),
+  and refuses requests that ask the model's provider to search the web, open
+  links or run tools, unless the owner sets `model.hosted_tools`.
 - A job can start from a copy of a project on this machine, uncommitted work
   included, instead of an empty folder. The owner lists `projects` in
   `agents.yaml`, and a workflow names one with `workspace.project`. The project

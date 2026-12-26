@@ -173,6 +173,8 @@ pub struct FoundAgent {
     pub model: Option<String>,
     /// Whether the owner still has to choose a model.
     pub needs_model: bool,
+    /// What else the owner has to do before it can start.
+    pub to_do: Option<String>,
 }
 
 /// A model server on this machine.
@@ -196,6 +198,7 @@ pub fn installed_agents(config: &AgentsConfig) -> Vec<FoundAgent> {
             program: find_program(name, agent).ok().map(|program| program.path),
             model: agent.model.as_ref().map(|model| model.id.clone()),
             needs_model: agent.needs_model(),
+            to_do: agent.check_allowed(name).err().map(|why| why.to_string()),
         })
         .collect()
 }
@@ -250,10 +253,14 @@ pub(crate) async fn read_models(request: reqwest::RequestBuilder) -> Option<Vec<
     }
     let list: Value = serde_json::from_slice(&text).ok()?;
     let models = list
-        .get("data")?
+        .get("data")
+        .or_else(|| list.get("models"))?
         .as_array()?
         .iter()
-        .filter_map(|model| model.get("id")?.as_str())
+        .filter_map(|model| {
+            let name = model.get("id").or_else(|| model.get("name"))?.as_str()?;
+            Some(name.strip_prefix("models/").unwrap_or(name))
+        })
         .map(|id| id.chars().filter(|c| !c.is_control()).collect::<String>())
         .filter(|id| id.len() <= LONGEST_NAME)
         .collect();

@@ -74,8 +74,8 @@ const MACH_SERVICES: &[&str] = &[
     "com.apple.trustd.agent",
 ];
 
-/// Folders that hold sign-ins or keys, relative to the home folder. A policy
-/// that would open one of them, or a folder above it, is refused.
+/// Folders and files that hold sign-ins or keys, relative to the home folder. A
+/// policy that would open one of them, or a folder above it, is refused.
 const SECRET_HOME_FOLDERS: &[&str] = &[
     ".ssh",
     ".gnupg",
@@ -83,6 +83,10 @@ const SECRET_HOME_FOLDERS: &[&str] = &[
     ".x0x",
     ".config/gcloud",
     ".config/gh",
+    ".config/x0x-symphony",
+    ".claude/.credentials.json",
+    ".gemini",
+    ".grok/auth.json",
     ".docker",
     ".kube",
     "Library/Keychains",
@@ -114,6 +118,7 @@ pub struct StrictPolicy {
     write_protected: BTreeSet<PathBuf>,
     secrets: BTreeSet<PathBuf>,
     loopback_ports: BTreeSet<u16>,
+    listen: bool,
 }
 
 impl StrictPolicy {
@@ -217,6 +222,17 @@ impl StrictPolicy {
         self
     }
 
+    /// Allow opening ports of its own.
+    ///
+    /// This is wider than it sounds. macOS cannot refuse the callers, and does
+    /// not hold the program to loopback: other machines on the same network can
+    /// connect too, and take whatever the program hands out.
+    #[must_use]
+    pub const fn listen(mut self) -> Self {
+        self.listen = true;
+        self
+    }
+
     /// Wrap a command so that it can only start inside this policy.
     ///
     /// # Errors
@@ -309,6 +325,10 @@ impl StrictPolicy {
             lines.push(format!(
                 "(allow network-outbound (remote ip \"localhost:{port}\"))"
             ));
+        }
+        if self.listen {
+            lines
+                .push("(allow network-bind network-inbound (local ip \"localhost:*\"))".to_owned());
         }
         // Last match wins, so these stay after every allow.
         for git in &self.write_protected {
@@ -676,11 +696,25 @@ mod tests {
             assert!(connect(port(&allowed)));
             assert!(!connect(port(&refused)));
             assert!(!run(&policy, &place.inside, "nc -z -w 2 1.1.1.1 443"));
+            let listen = "perl -MSocket -e 'socket(S,PF_INET,SOCK_STREAM,0);bind(S,sockaddr_in(0,INADDR_LOOPBACK)) or exit 1;listen(S,1) or exit 1'";
+            assert!(!run(&policy, &place.inside, listen));
             assert!(!run(
                 &policy,
                 &place.inside,
-                "perl -MSocket -e 'socket(S,PF_INET,SOCK_STREAM,0);bind(S,sockaddr_in(0,INADDR_ANY)) or exit 1;listen(S,1) or exit 1'"
+                &listen.replace("INADDR_LOOPBACK", "INADDR_ANY")
             ));
+
+            // Opening a port does not open a way out.
+            let listening = policy.listen();
+            assert!(run(&listening, &place.inside, listen));
+            let refused = port(&refused);
+            for closed in [format!("127.0.0.1 {refused}"), "1.1.1.1 443".to_owned()] {
+                assert!(!run(
+                    &listening,
+                    &place.inside,
+                    &format!("nc -z -w 2 {closed}")
+                ));
+            }
         }
 
         #[test]

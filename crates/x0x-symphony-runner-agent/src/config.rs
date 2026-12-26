@@ -14,13 +14,15 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{credential::SignIn, output::OutputSpec, Error, Result};
+use crate::{api::Api, credential::SignIn, output::OutputSpec, Error, Result};
 
 const BUILT_IN: &str = include_str!("agents.yaml");
 
 /// Name of the owner's file inside the runner's data folder.
 pub const AGENTS_FILE: &str = "agents.yaml";
 const LARGEST_FILE: u64 = 1024 * 1024;
+/// Stands for a model's name in `allow`.
+pub(crate) const MODEL_IN_PATH: &str = "{model}";
 
 /// Every agent and discovery hint the owner has configured.
 #[derive(Clone, Debug, Deserialize)]
@@ -69,18 +71,42 @@ pub enum Protocol {
     Lines,
 }
 
+/// Whether an agent may open ports of its own while it works.
+///
+/// macOS cannot refuse the callers, nor hold the agent to this machine. So
+/// others on the same network can connect, and an agent that is misled could
+/// hand them the project.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Listen {
+    /// It may not.
+    #[default]
+    Never,
+    /// It does not work without, so it does not start until the owner allows it.
+    Ask,
+    /// It may.
+    Allow,
+}
+
 /// The model an agent uses.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
     /// Base URL. Plain `http` is accepted only for this machine.
     pub url: String,
+    /// The API it speaks. Decides where the key goes.
+    #[serde(default)]
+    pub api: Api,
     /// Model name to ask for.
     pub id: String,
     /// Other models that the agent may ask the same server for. Requests for
     /// any model but these and `id` are refused.
     #[serde(default)]
     pub also: BTreeSet<String>,
+    /// Whether the agent may have the provider search the web, open links or
+    /// run code for it. It can send the project anywhere that way.
+    #[serde(default)]
+    pub hosted_tools: bool,
     /// Sign-in added by the gateway, outside the sandbox.
     #[serde(default)]
     pub sign_in: SignIn,
@@ -152,6 +178,10 @@ pub struct AgentSpec {
     /// Arguments.
     #[serde(default)]
     pub args: Vec<String>,
+    /// More arguments for the turns after one that went well, for
+    /// [`Protocol::Lines`]. This is how an agent goes on where it was.
+    #[serde(default)]
+    pub later_args: Vec<String>,
     /// How to talk to it.
     pub protocol: Protocol,
     /// How to read its output, for [`Protocol::Lines`].
@@ -169,10 +199,18 @@ pub struct AgentSpec {
     /// Hosts it may reach directly, `name` or `name:port`.
     #[serde(default)]
     pub hosts: BTreeSet<String>,
+    /// Whether it may open ports of its own.
+    #[serde(default)]
+    pub listen: Listen,
+    /// Whether to ask it for `model.id` when a session opens, for
+    /// [`Protocol::Acp`]. Some agents take their model from no setting.
+    #[serde(default)]
+    pub choose_model: bool,
     /// The model it uses.
     #[serde(default)]
     pub model: Option<ModelSpec>,
-    /// What the gateway forwards, as `METHOD /path`.
+    /// What the gateway forwards, as `METHOD /path`. A query has to match too,
+    /// and `{model}` stands for one of the owner's models.
     #[serde(default)]
     pub allow: BTreeSet<String>,
     /// Extra request headers the gateway forwards. A final `*` matches the rest.
@@ -379,6 +417,31 @@ impl AgentSpec {
         self.model.is_none() && !self.allow.is_empty()
     }
 
+    /// What the owner still has to do before this agent can start, apart from
+    /// installing it and choosing a model.
+    ///
+    /// # Errors
+    ///
+    /// Says what that is.
+    pub fn check_allowed(&self, name: &str) -> Result<()> {
+        let key = self
+            .model
+            .as_ref()
+            .and_then(|model| model.sign_in.check_key().err());
+        if self.listen == Listen::Ask {
+            let also = key.map(|key| format!(". Also, {key}")).unwrap_or_default();
+            return Err(Error::config(
+                format!("agents.{name}.listen"),
+                format!(
+                    "this program only works if it may open a port. While a job runs, others on \
+                     your network could then connect to it, and a misled agent could give them the \
+                     project. If you accept that, set agents.{name}.listen to allow in {AGENTS_FILE}{also}"
+                ),
+            ));
+        }
+        key.map_or(Ok(()), Err)
+    }
+
     fn prepare(&mut self, name: &str) -> Result<()> {
         let bad =
             |key: &str, message: &str| Err(Error::config(format!("agents.{name}.{key}"), message));
@@ -389,6 +452,12 @@ impl AgentSpec {
                 .any(|program| program.trim().is_empty())
         {
             return bad("programs", "needs at least one program name");
+        }
+        if !self.later_args.is_empty() && self.protocol != Protocol::Lines {
+            return bad("later_args", "needs `protocol: lines`");
+        }
+        if self.choose_model && self.protocol != Protocol::Acp {
+            return bad("choose_model", "needs `protocol: acp`");
         }
         if self.turn_timeout_ms == 0 {
             return bad("turn_timeout_ms", "must be more than 0");
@@ -416,13 +485,17 @@ impl AgentSpec {
             let ok = entry.split_once(' ').is_some_and(|(method, path)| {
                 method.bytes().all(|byte| byte.is_ascii_uppercase())
                     && !method.is_empty()
-                    && is_plain_path(path)
+                    && is_plain_target(path)
             });
             if !ok {
                 return bad("allow", "entries look like `POST /chat/completions`");
             }
         }
         if let Some(model) = &self.model {
+            let plain = |id: &String| !id.is_empty() && !id.contains([' ', '\n', '\t']);
+            if !std::iter::once(&model.id).chain(&model.also).all(plain) {
+                return bad("model.id", "must be a model's name, without spaces");
+            }
             check_model_url(&model.url).or_else(|message| bad("model.url", &message))?;
         }
         expand_all(&mut self.search);
@@ -444,6 +517,22 @@ impl AgentSpec {
         }
         Ok(())
     }
+}
+
+/// A path in `allow`, with perhaps one `{model}` and a query.
+fn is_plain_target(target: &str) -> bool {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    is_plain_path(&path.replacen(MODEL_IN_PATH, "m", 1)) && query.is_none_or(is_plain_query)
+}
+
+fn is_plain_query(query: &str) -> bool {
+    !query.is_empty()
+        && query
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"=&-_.".contains(&byte))
 }
 
 /// A path the gateway can compare byte for byte.
@@ -505,14 +594,13 @@ fn drop_replaced_sign_ins(base: &mut Value, owner: &Value) {
         return;
     };
     for (name, agent) in agents {
-        let model = agent.get("model");
-        let replaced = ["url", "sign_in"]
-            .iter()
-            .any(|key| model.and_then(|model| model.get(key)).is_some());
+        let given = |key: &str| agent.get("model").and_then(|model| model.get(key));
         let old = base
             .get_mut("agents")
             .and_then(|agents| agents.get_mut(name)?.get_mut("model")?.as_object_mut());
-        if let (true, Some(old)) = (replaced, old) {
+        let Some(old) = old else { continue };
+        let moved = given("url").is_some_and(|url| old.get("url") != Some(url));
+        if moved || given("sign_in").is_some() {
             old.remove("sign_in");
         }
     }
@@ -699,7 +787,7 @@ mod tests {
         }
         assert!(
             message(config.for_workflow(&json!({"kind": "agent", "agent": "nope"})))
-                .contains("known: grok, pi")
+                .contains("known: agy, claude, grok, pi")
         );
     }
 
@@ -761,6 +849,79 @@ mod tests {
         for (mode, ok) in [(0o600, true), (0o644, true), (0o664, false), (0o666, false)] {
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).expect("chmod");
             assert_eq!(AgentsConfig::load(dir.path()).is_ok(), ok, "{mode:o}");
+        }
+    }
+
+    #[test]
+    fn requests_can_name_a_model_and_a_query() {
+        let with = |entry: &str| {
+            let entry = json!(entry);
+            AgentsConfig::from_owner_yaml(&format!("agents: {{grok: {{allow: [{entry}]}}}}"))
+        };
+        for good in [
+            "POST /m?beta=true",
+            "POST /v1/{model}:x?alt=sse",
+            "GET /{model}",
+        ] {
+            assert!(with(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "POST /m?",
+            "POST /m?a=%2f",
+            "POST /m?a?b",
+            "POST /{model}/{model}",
+            "POST /{other}",
+            "POST /m?a={model}",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_commands_have_later_arguments() {
+        let error = AgentsConfig::from_owner_yaml("agents: {grok: {later_args: [-c]}}");
+        assert!(error.expect_err("acp").to_string().contains("later_args"));
+    }
+
+    #[test]
+    fn a_key_for_another_address_is_not_kept() {
+        let yaml = "agents: {claude: {model: {url: 'http://127.0.0.1:1', id: x}}}";
+        let config = AgentsConfig::from_owner_yaml(yaml).expect("config");
+        let model = config.agents["claude"].model.as_ref().expect("model");
+        assert!(model.sign_in.file().is_none() && model.api == Api::Anthropic);
+
+        let yaml = "agents: {claude: {model: {url: 'https://api.anthropic.com', id: x}}}";
+        let config = AgentsConfig::from_owner_yaml(yaml).expect("config");
+        let model = config.agents["claude"].model.as_ref().expect("model");
+        assert!(model.sign_in.file().is_some(), "the address is the same");
+    }
+
+    #[test]
+    fn all_that_is_missing_is_said_at_once() {
+        let yaml =
+            "agents: {agy: {model: {sign_in: {from: file, path: /no/such/key, renew: make one}}}}";
+        let config = AgentsConfig::from_owner_yaml(yaml).expect("config");
+        let why = config.agents["agy"]
+            .check_allowed("agy")
+            .expect_err("not yet")
+            .to_string();
+        for part in [
+            "open a port",
+            "agents.agy.listen to allow",
+            "/no/such/key: there is no key yet",
+            "make one",
+        ] {
+            assert!(why.contains(part), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_models_name_has_no_spaces() {
+        for id in ["''", "'a b'"] {
+            assert!(AgentsConfig::from_owner_yaml(&format!(
+                "agents: {{agy: {{model: {{id: {id}}}}}}}"
+            ))
+            .is_err());
         }
     }
 }

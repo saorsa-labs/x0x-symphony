@@ -13,6 +13,7 @@ use tokio::{
 use x0x_symphony_core::{TurnStatus, UsageReport};
 
 use crate::{
+    gateway::name_models,
     output::{Lines, Tail},
     permission::{Decider, Decision, PermissionRequest},
     session::Record,
@@ -42,7 +43,13 @@ pub(crate) struct TurnEnd {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Acp<R, W> {
-    pub(crate) async fn connect(output: R, input: W, workspace: &str) -> Result<Self> {
+    /// Open a session, with `model` if the agent has to be asked for one.
+    pub(crate) async fn connect(
+        output: R,
+        input: W,
+        workspace: &str,
+        model: Option<&str>,
+    ) -> Result<Self> {
         let mut acp = Self {
             lines: Lines::new(output),
             input,
@@ -66,7 +73,40 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Acp<R, W> {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Protocol("session/new gave no sessionId".to_owned()))?
             .clone_into(&mut acp.session_id);
+        if let Some(model) = model {
+            acp.choose_model(&session, model).await?;
+        }
         Ok(acp)
+    }
+
+    async fn choose_model(&mut self, session: &Value, model: &str) -> Result<()> {
+        let options = session.get("configOptions").and_then(Value::as_array);
+        let choice = options
+            .into_iter()
+            .flatten()
+            .find(|option| option.get("category").and_then(Value::as_str) == Some("model"));
+        let Some(id) = choice.and_then(|choice| choice.get("id")) else {
+            return Err(Error::Protocol(
+                "it does not let its model be chosen".to_owned(),
+            ));
+        };
+        let offered = choice.map(values_of).unwrap_or_default();
+        if !offered.iter().any(|offered| offered == model) {
+            return Err(Error::config(
+                "model.id",
+                format!(
+                    "the agent does not know the model \"{model}\". {}",
+                    name_models(&offered)
+                ),
+            ));
+        }
+        let id = self
+            .ask(
+                "session/set_config_option",
+                json!({"sessionId": self.session_id, "configId": id, "value": model}),
+            )
+            .await?;
+        self.answer_to(id).await.map(drop)
     }
 
     pub(crate) async fn turn(
@@ -258,6 +298,17 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Acp<R, W> {
         sent.await
             .map_err(|source| Error::io("agent input", source))
     }
+}
+
+/// What a choice offers. Options can be in named groups.
+fn values_of(choice: &Value) -> Vec<String> {
+    let options = |of: &Value| of.get("options").and_then(Value::as_array).cloned();
+    options(choice)
+        .into_iter()
+        .flatten()
+        .flat_map(|option| options(&option).unwrap_or_else(|| vec![option]))
+        .filter_map(|option| option.get("value")?.as_str().map(short))
+        .collect()
 }
 
 fn is_answer(message: &Value, id: u64) -> bool {

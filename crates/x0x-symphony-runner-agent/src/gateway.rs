@@ -1,7 +1,15 @@
 //! The way to the model: one fixed upstream, listed requests only, and the
 //! real sign-in added out here where the agent cannot see it.
 
-use std::{collections::BTreeSet, convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
@@ -19,10 +27,13 @@ use tokio::{
 };
 
 use crate::{
-    config::{is_loopback, is_plain_path, ModelSpec},
+    acp::short,
+    api::Api,
+    config::{is_loopback, is_plain_path, ModelSpec, MODEL_IN_PATH},
     credential::{Secret, SignIn},
     discover::read_models,
     door::{new_token, same_token, Door},
+    hosted::asked_of_provider,
     terms::Meter,
     usage::{ask_for_usage, asked_model, UsageScan},
     Error, Result,
@@ -42,8 +53,9 @@ const SILENCE_LIMIT: Duration = Duration::from_mins(15);
 
 type Body = UnsyncBoxBody<Bytes, reqwest::Error>;
 
-/// Told the name of a model that the agent asked for and may not use.
-pub(crate) type OnRefusedModel = Arc<dyn Fn(&str) + Send + Sync>;
+/// Told what the agent asked for and may not have: `model` or `hosted_tool`,
+/// and which one.
+pub(crate) type OnRefused = Arc<dyn Fn(&'static str, &str) + Send + Sync>;
 
 pub(crate) struct Gateway {
     pub(crate) door: Door,
@@ -53,11 +65,16 @@ pub(crate) struct Gateway {
     /// Set while the owner's model seems to be missing. Not proof that the turn
     /// has failed: an agent may try another request, and that may work.
     pub(crate) model_problem: watch::Sender<Option<String>>,
+    /// How the last request of this turn to the owner's model was answered. An
+    /// agent that asks only for other models has the first refusal here.
+    pub(crate) last_answer: watch::Sender<Option<StatusCode>>,
 }
 
 struct Rules {
     token: String,
     upstream: String,
+    api: Api,
+    hosted_tools: bool,
     model: String,
     allow: BTreeSet<String>,
     forward_headers: BTreeSet<String>,
@@ -66,8 +83,26 @@ struct Rules {
     client: reqwest::Client,
     sign_in_problem: watch::Sender<Option<String>>,
     model_problem: watch::Sender<Option<String>>,
+    last_answer: watch::Sender<Option<StatusCode>>,
+    /// How many requests there were for the owner's model.
+    asked: Arc<AtomicU64>,
     meter: Arc<Meter>,
-    refused_model: OnRefusedModel,
+    refused: OnRefused,
+}
+
+/// Where a request on the agent's list names its model.
+enum Named {
+    InBody,
+    InPath(String),
+}
+
+/// A request that has passed the checks.
+struct Ask {
+    method: Method,
+    headers: HeaderMap,
+    body: Bytes,
+    /// `None` for one that only reads a list.
+    count: Option<Count>,
 }
 
 /// Counts the tokens of one request, however it ends. An agent can hang up at
@@ -95,7 +130,7 @@ impl Gateway {
         allow: &BTreeSet<String>,
         forward_headers: &BTreeSet<String>,
         meter: Arc<Meter>,
-        refused_model: OnRefusedModel,
+        refused: OnRefused,
     ) -> Result<Self> {
         let url = reqwest::Url::parse(&model.url)
             .map_err(|error| Error::config("model.url", error.to_string()))?;
@@ -109,9 +144,12 @@ impl Gateway {
         let token = new_token();
         let sign_in_problem = watch::channel(None).0;
         let model_problem = watch::channel(None).0;
+        let last_answer = watch::channel(None).0;
         let rules = Arc::new(Rules {
             token: token.clone(),
             upstream: model.url.trim_end_matches('/').to_owned(),
+            api: model.api,
+            hosted_tools: model.hosted_tools,
             model: model.id.clone(),
             also: model.also.clone(),
             allow: allow.clone(),
@@ -123,8 +161,10 @@ impl Gateway {
             client: client.build()?,
             sign_in_problem: sign_in_problem.clone(),
             model_problem: model_problem.clone(),
+            last_answer: last_answer.clone(),
+            asked: Arc::default(),
             meter,
-            refused_model,
+            refused,
         });
         let door = Door::open(move |stream| {
             let rules = Arc::clone(&rules);
@@ -146,6 +186,7 @@ impl Gateway {
             token,
             sign_in_problem,
             model_problem,
+            last_answer,
         })
     }
 
@@ -156,26 +197,35 @@ impl Gateway {
 
 impl Rules {
     async fn answer(&self, request: Request<Incoming>) -> Response<Body> {
-        let given = request
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        if !given.is_some_and(|given| same_token(&self.token, given)) {
+        let given = |name| request.headers().get(name)?.to_str().ok();
+        let bearer = given(header::AUTHORIZATION).and_then(|value| value.strip_prefix("Bearer "));
+        let key = self.api.key_header().and_then(given);
+        let known = [bearer, key]
+            .into_iter()
+            .flatten()
+            .any(|given| same_token(&self.token, given));
+        if !known {
             return refusal(
                 StatusCode::UNAUTHORIZED,
                 "this gateway belongs to another session",
             );
         }
-        let path = request.uri().path().to_owned();
-        let wanted = format!("{} {path}", request.method());
-        if request.uri().query().is_some() || !is_plain_path(&path) || !self.allow.contains(&wanted)
-        {
+        let path = request.uri().path();
+        let target = match request.uri().query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        };
+        let listed = self.find(&format!("{} {target}", request.method()));
+        let asks = request.method() != Method::GET;
+        let Some(named) = listed.filter(|_| is_plain_path(path)) else {
+            if asks {
+                self.note(StatusCode::FORBIDDEN, false);
+            }
             return refusal(
                 StatusCode::FORBIDDEN,
                 "this request is not on the agent's list",
             );
-        }
+        };
         let secret = match self.sign_in.read().await {
             Ok(secret) => secret,
             Err(error) => {
@@ -183,15 +233,54 @@ impl Rules {
                 return refusal(StatusCode::UNAUTHORIZED, "the owner has to sign in again");
             }
         };
-        self.forward(request, &path, secret).await
+        let mut for_other_model = false;
+        let answer = match self
+            .receive(request, &target, named, &mut for_other_model)
+            .await
+        {
+            Ok(ask) => {
+                let for_owners_model = asks && !for_other_model;
+                self.send(ask, &target, secret, for_owners_model).await
+            }
+            Err(refused) => refused,
+        };
+        if asks {
+            self.note(answer.status(), !for_other_model);
+        }
+        answer
     }
 
-    async fn forward(
+    /// Remember how a request was answered.
+    fn note(&self, status: StatusCode, for_owners_model: bool) {
+        self.last_answer.send_if_modified(|last| {
+            let tells = for_owners_model || (last.is_none() && !status.is_success());
+            if tells {
+                *last = Some(status);
+            }
+            tells
+        });
+    }
+
+    /// Look a request up in the agent's list.
+    fn find(&self, wanted: &str) -> Option<Named> {
+        if self.allow.contains(wanted) {
+            return Some(Named::InBody);
+        }
+        self.allow.iter().find_map(|entry| {
+            let (before, after) = entry.split_once(MODEL_IN_PATH)?;
+            let model = wanted.strip_prefix(before)?.strip_suffix(after)?;
+            Some(Named::InPath(model.to_owned()))
+        })
+    }
+
+    /// Read a request and hold it to the owner's rules.
+    async fn receive(
         &self,
         request: Request<Incoming>,
-        path: &str,
-        secret: Option<Secret>,
-    ) -> Response<Body> {
+        target: &str,
+        named: Named,
+        for_other_model: &mut bool,
+    ) -> std::result::Result<Ask, Response<Body>> {
         let method = request.method().clone();
         // Reading a list costs nothing and names no model. Anything else is
         // counted before its body is read, so that refused requests count too
@@ -205,37 +294,58 @@ impl Rules {
                     sent: false,
                     _permit: permit,
                 }),
-                Err(why) => return refusal(StatusCode::TOO_MANY_REQUESTS, &why),
+                Err(why) => return Err(refusal(StatusCode::TOO_MANY_REQUESTS, &why)),
             };
         }
         let headers = self.headers_to_forward(request.headers());
         let body = Limited::new(request.into_body(), LARGEST_REQUEST).collect();
         let Ok(Ok(body)) = timeout(REQUEST_LIMIT, body).await else {
-            return refusal(
+            return Err(refusal(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "the request is too large, too slow or was cut off",
-            );
+            ));
         };
         let mut body = body.to_bytes();
-        let mut for_owners_model = false;
+        if let (None, Named::InPath(model)) = (&count, &named) {
+            self.check_model(model)?;
+        }
         if let Some(count) = &mut count {
-            for_owners_model = match self.check_model(&body) {
-                Ok(model) => model == self.model,
-                Err(refused) => return refused,
-            };
+            self.check_body(&body, named, for_other_model)?;
             // Other APIs always say what an answer used, or refuse this field.
-            if self.meter.needs_tokens() && path.ends_with("/completions") {
+            if self.meter.needs_tokens() && path_of(target).ends_with("/completions") {
                 body = ask_for_usage(&body).map_or(body, Bytes::from);
             }
             count.sent = true;
         }
+        Ok(Ask {
+            method,
+            headers,
+            body,
+            count,
+        })
+    }
+
+    async fn send(
+        &self,
+        ask: Ask,
+        target: &str,
+        secret: Option<Secret>,
+        for_owners_model: bool,
+    ) -> Response<Body> {
+        let Ask {
+            method,
+            headers,
+            body,
+            mut count,
+        } = ask;
+        let number = for_owners_model.then(|| self.asked.fetch_add(1, Ordering::SeqCst) + 1);
         let mut upstream = self
             .client
-            .request(method, format!("{}{path}", self.upstream))
+            .request(method, format!("{}{target}", self.upstream))
             .headers(headers)
             .body(body);
         if let Some(secret) = &secret {
-            upstream = upstream.bearer_auth(secret.reveal());
+            upstream = self.api.sign(upstream, secret.reveal());
         }
         let answer = match upstream.send().await {
             Ok(answer) => answer,
@@ -251,14 +361,17 @@ impl Rules {
         let status = answer.status();
         if !status.is_success() {
             not_answered(&mut count);
-        }
-        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            self.report(&self.sign_in.renew_hint());
-            return refusal(status, "the model refused the sign-in");
-        }
-        if !status.is_success() {
             let retry = answer.headers().get(header::RETRY_AFTER).cloned();
             let text = error_text(answer, secret.as_ref()).await;
+            if self.refuses_sign_in(status, &text) {
+                let hint = self.sign_in.renew_hint();
+                // It can also be an account without credit, or a country.
+                self.report(&match said(&text) {
+                    Some(said) => format!("{hint}. The model server said: {said}"),
+                    None => hint,
+                });
+                return refusal(StatusCode::UNAUTHORIZED, "the model refused the sign-in");
+            }
             // Before the agent hears of it, so that the owner learns the reason
             // even if the agent gives up at once.
             if let Some(missing) = self
@@ -288,7 +401,15 @@ impl Rules {
         if let Some(count) = &mut count {
             count.scan = Some(UsageScan::new(streamed));
         }
-        let body = StreamBody::new(counted(answer.bytes_stream(), count).map_ok(Frame::data));
+        let last_answer = self.last_answer.clone();
+        let asked = Arc::clone(&self.asked);
+        let parts = answer.bytes_stream().inspect_err(move |_error| {
+            // An agent may have asked again since.
+            if number.is_some_and(|number| number == asked.load(Ordering::SeqCst)) {
+                last_answer.send_replace(Some(StatusCode::BAD_GATEWAY));
+            }
+        });
+        let body = StreamBody::new(counted(parts, count).map_ok(Frame::data));
         response.body(body.boxed_unsync()).unwrap_or_else(|_error| {
             refusal(StatusCode::BAD_GATEWAY, "the model's answer was malformed")
         })
@@ -321,29 +442,83 @@ impl Rules {
         })
     }
 
+    fn refuses_sign_in(&self, status: StatusCode, error: &str) -> bool {
+        // Google says 400 to a wrong key. Its message can repeat the agent's
+        // words, so only the reason counts.
+        let wrong_key = || {
+            let error: serde_json::Value = serde_json::from_str(error).ok()?;
+            let details = error.pointer("/error/details")?.as_array()?;
+            Some(details.iter().any(|detail| {
+                detail
+                    .get("reason")
+                    .is_some_and(|why| why == "API_KEY_INVALID")
+            }))
+        };
+        status == StatusCode::UNAUTHORIZED
+            || status == StatusCode::FORBIDDEN
+            || (self.api == Api::Gemini
+                && status == StatusCode::BAD_REQUEST
+                && wrong_key() == Some(true))
+    }
+
     fn report(&self, problem: &str) {
         self.sign_in_problem.send_replace(Some(problem.to_owned()));
     }
 
-    /// Hold the agent to the models that the owner allows. Returns the one it
-    /// asks for.
+    /// Hold the agent to the models that the owner allows.
     // The refusal is what the caller needs, and it is not kept.
     #[allow(clippy::result_large_err)]
-    fn check_model(&self, request: &[u8]) -> std::result::Result<String, Response<Body>> {
-        let Some(model) = asked_model(request) else {
-            return Err(refusal(
-                StatusCode::BAD_REQUEST,
-                "the request has to be JSON and name one model, once",
-            ));
-        };
-        if model == self.model || self.also.contains(&model) {
-            return Ok(model);
+    fn check_model(&self, model: &str) -> std::result::Result<(), Response<Body>> {
+        if model == self.model || self.also.contains(model) {
+            return Ok(());
         }
-        (self.refused_model)(&model);
+        (self.refused)("model", model);
         Err(refusal(
             StatusCode::FORBIDDEN,
             &format!("the owner allows only the model \"{}\"", self.model),
         ))
+    }
+
+    /// Hold the agent to its models, and them to thinking. Also says whether it
+    /// asks for another model than the owner's main one.
+    // The refusal is what the caller needs, and it is not kept.
+    #[allow(clippy::result_large_err)]
+    fn check_body(
+        &self,
+        request: &[u8],
+        named: Named,
+        for_other_model: &mut bool,
+    ) -> std::result::Result<(), Response<Body>> {
+        let unclear = || {
+            refusal(
+                StatusCode::BAD_REQUEST,
+                "the request has to be JSON and name one model, once",
+            )
+        };
+        let in_path = match named {
+            Named::InPath(model) => Some(model),
+            Named::InBody => None,
+        };
+        let model = asked_model(request, in_path).ok_or_else(unclear)?;
+        *for_other_model = model != self.model;
+        self.check_model(&model)?;
+        if self.hosted_tools {
+            return Ok(());
+        }
+        match asked_of_provider(self.api, request) {
+            Err(()) => Err(unclear()),
+            Ok(None) => Ok(()),
+            Ok(Some(what)) => {
+                (self.refused)("hosted_tool", &what);
+                Err(refusal(
+                    StatusCode::FORBIDDEN,
+                    &format!(
+                        "the request asks the model's provider to do more than think: {what}. \
+                         The owner allows that with model.hosted_tools in agents.yaml"
+                    ),
+                ))
+            }
+        }
     }
 
     /// What to tell the owner if this error means that their model does not
@@ -363,9 +538,9 @@ impl Rules {
         if !(not_found || named) || !for_owners_model {
             return None;
         }
-        let mut ask = self.client.get(format!("{}/models", self.upstream));
+        let mut ask = self.api.list_models(&self.client, &self.upstream);
         if let Some(secret) = secret {
-            ask = ask.bearer_auth(secret.reveal());
+            ask = self.api.sign(ask, secret.reveal());
         }
         let offered = timeout(LIST_LIMIT, read_models(ask)).await.ok().flatten();
         let text = match offered {
@@ -382,6 +557,16 @@ impl Rules {
         };
         Some(hide(text, secret))
     }
+}
+
+fn path_of(target: &str) -> &str {
+    target.split('?').next().unwrap_or(target)
+}
+
+/// The message in an error, short enough to show.
+fn said(error: &str) -> Option<String> {
+    let error: serde_json::Value = serde_json::from_str(error).ok()?;
+    error.pointer("/error/message")?.as_str().map(short)
 }
 
 /// The model refused the request or was never reached, so it used nothing.
@@ -419,6 +604,7 @@ fn never_forwarded(name: &HeaderName) -> bool {
         "te",
         "trailer",
         "x-api-key",
+        "x-goog-api-key",
     ]
     .contains(&name)
         || name.starts_with("proxy-")
@@ -438,7 +624,7 @@ fn copy_answer_headers(from: &HeaderMap, to: &mut HeaderMap) {
     }
 }
 
-fn name_models(offered: &[String]) -> String {
+pub(crate) fn name_models(offered: &[String]) -> String {
     if offered.is_empty() {
         return "It offers none".to_owned();
     }
@@ -515,7 +701,7 @@ mod tests {
 
     const REAL: &str = "made-up-real-token";
 
-    /// Between the answer to most requests and the one to `GET /v1/models`.
+    /// Between the answer to most requests and the one to a list of models.
     const SPLIT: &str = "<then>";
 
     /// A stand-in model server: records requests, gives the same raw answer.
@@ -530,7 +716,7 @@ mod tests {
                 let mut request = vec![0; 65_536];
                 let size = stream.read(&mut request).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..size]).into_owned();
-                let answer = if request.starts_with("GET /v1/models ") {
+                let answer = if request.starts_with("GET ") {
                     list
                 } else {
                     other
@@ -570,6 +756,11 @@ mod tests {
 
     #[cfg(unix)]
     async fn setup_with_limits(answer: String, limits: JobLimits) -> Setup {
+        setup_for(Api::Openai, false, answer, limits).await
+    }
+
+    #[cfg(unix)]
+    async fn setup_for(api: Api, hosted_tools: bool, answer: String, limits: JobLimits) -> Setup {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sign-in.json");
@@ -578,6 +769,8 @@ mod tests {
         let (url, seen) = upstream(answer).await;
         let model = ModelSpec {
             url,
+            api,
+            hosted_tools,
             id: "m".to_owned(),
             also: BTreeSet::from(["small".to_owned()]),
             sign_in: SignIn::JsonFile {
@@ -592,10 +785,14 @@ mod tests {
         let log = Arc::clone(&refused);
         let gateway = Gateway::open(
             &model,
-            &BTreeSet::from(["POST /chat/completions".to_owned()]),
+            &BTreeSet::from([
+                "POST /chat/completions".to_owned(),
+                "POST /messages?beta=true".to_owned(),
+                "POST /models/{model}:stream?alt=sse".to_owned(),
+            ]),
             &BTreeSet::from(["x-vendor-*".to_owned()]),
             Arc::clone(&meter),
-            Arc::new(move |model| log.lock().expect("log").push(model.to_owned())),
+            Arc::new(move |kind, name| log.lock().expect("log").push(format!("{kind} {name}"))),
         )
         .await
         .expect("open");
@@ -757,6 +954,182 @@ mod tests {
         setup.gateway.model_problem.borrow().clone()
     }
 
+    /// Send with the token where that API has its key.
+    #[cfg(unix)]
+    async fn post_with_key(setup: &Setup, api: Api, target: &str, body: &'static str) -> u16 {
+        let name = api.key_header().expect("a header");
+        let request = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client");
+        let request = request
+            .post(format!("{}{target}", setup.gateway.url()))
+            .header(name, &setup.gateway.token)
+            .body(body);
+        let answer = request.send().await.expect("answer");
+        answer.status().as_u16()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_key_goes_where_the_api_wants_it() {
+        for (api, target, body, header) in [
+            (Api::Anthropic, "/messages?beta=true", FOR_M, "x-api-key"),
+            (
+                Api::Gemini,
+                "/models/m:stream?alt=sse",
+                "{}",
+                "x-goog-api-key",
+            ),
+        ] {
+            let limits = JobLimits::default();
+            let setup = setup_for(api, false, reply("200 OK", "", "hello"), limits).await;
+            assert_eq!(post_with_key(&setup, api, target, body).await, 200);
+            // In the other place it is fine too, but does not go on from there.
+            let token = setup.gateway.token.clone();
+            assert_eq!(post_body(&setup.gateway, target, &token, body).await.0, 200);
+            for seen in setup.seen.lock().expect("log").iter() {
+                let seen = seen.to_ascii_lowercase();
+                assert!(
+                    seen.starts_with(&format!("post /v1{target} http/1.1")),
+                    "{seen}"
+                );
+                assert!(seen.contains(&format!("{header}: {REAL}\r\n")), "{seen}");
+                assert_eq!(seen.matches("api-key").count(), 1, "{seen}");
+                assert!(
+                    !seen.contains("authorization") && !seen.contains(&token.to_ascii_lowercase())
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_in_the_path_is_held_to_the_list() {
+        let setup = setup_for(
+            Api::Gemini,
+            false,
+            reply("200 OK", "", "hello"),
+            JobLimits::default(),
+        )
+        .await;
+        for (target, body, status) in [
+            ("/models/small:stream?alt=sse", "{}", 200),
+            ("/models/dear:stream?alt=sse", "{}", 403),
+            ("/models/m/../dear:stream?alt=sse", "{}", 403),
+            ("/models/m%2f:stream?alt=sse", "{}", 403),
+            ("/models/m:stream", "{}", 403),
+            ("/models/m:stream?alt=sse&key=x", "{}", 403),
+            ("/models/m:other?alt=sse", "{}", 403),
+            ("/models/m:stream?alt=sse", r#"{"model":"dear"}"#, 400),
+            ("/models/m:stream?alt=sse", "[]", 400),
+        ] {
+            let answer = post_with_key(&setup, Api::Gemini, target, body).await;
+            assert_eq!(answer, status, "{target} {body}");
+        }
+        assert_eq!(setup.seen.lock().expect("log").len(), 1);
+        assert!(setup
+            .refused
+            .lock()
+            .expect("log")
+            .contains(&"model dear".to_owned()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_provider_only_thinks_unless_the_owner_says_so() {
+        let ask = r#"{"model":"m","tools":[{"type":"web_search_1"}]}"#;
+        for (allowed, status) in [(false, 403), (true, 200)] {
+            let setup = setup_for(
+                Api::Anthropic,
+                allowed,
+                reply("200 OK", "", "hello"),
+                JobLimits::default(),
+            )
+            .await;
+            let answer = post_with_key(&setup, Api::Anthropic, "/messages?beta=true", ask).await;
+            assert_eq!(answer, status);
+            assert_eq!(setup.seen.lock().expect("log").len(), usize::from(allowed));
+            assert_eq!(
+                setup.refused.lock().expect("log").len(),
+                usize::from(!allowed)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_owner_hears_why_a_key_is_refused() {
+        for (api, status, error) in [
+            (
+                Api::Gemini,
+                "400 Bad Request",
+                r#"{"error":{"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}"#,
+            ),
+            (
+                Api::Openai,
+                "403 Forbidden",
+                r#"{"error":{"message":"API key not valid."}}"#,
+            ),
+        ] {
+            let setup = setup_for(api, false, reply(status, "", error), JobLimits::default()).await;
+            let token = setup.gateway.token.clone();
+            assert_eq!(
+                post(&setup.gateway, "/chat/completions", &token).await.0,
+                401
+            );
+            assert_eq!(
+                setup.gateway.sign_in_problem.borrow().as_deref(),
+                Some("log in. The model server said: API key not valid.")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_last_answer_is_that_of_the_owners_model() {
+        let last = |setup: &Setup| setup.gateway.last_answer.borrow().map(|s| s.as_u16());
+        let good = setup(reply("200 OK", "", "hello")).await;
+        let bad = setup(reply("500 Internal Server Error", "", "?")).await;
+        let small = r#"{"model": "small"}"#;
+        let token = bad.gateway.token.clone();
+        for (body, status) in [(FOR_M, 500), (small, 500)] {
+            post_body(&bad.gateway, "/chat/completions", &token, body).await;
+            assert_eq!(last(&bad), Some(status), "{body}");
+        }
+        let token = good.gateway.token.clone();
+        let dear = r#"{"model": "dear"}"#;
+        for (body, status) in [
+            (small, None),
+            (dear, Some(403)),
+            (FOR_M, Some(200)),
+            (dear, Some(200)),
+            ("{}", Some(400)),
+        ] {
+            post_body(&good.gateway, "/chat/completions", &token, body).await;
+            assert_eq!(last(&good), status, "{body}");
+        }
+        let none = setup(reply("200 OK", "", "{}")).await;
+        post(&none.gateway, "/not-on-the-list", &none.gateway.token).await;
+        assert_eq!(last(&none), Some(403), "it asked for nothing else");
+        let cut = setup(
+            "HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\nhalf".to_owned(),
+        )
+        .await;
+        let answer = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .post(format!("{}/chat/completions", cut.gateway.url()))
+            .bearer_auth(&cut.gateway.token)
+            .body(FOR_M)
+            .send()
+            .await
+            .expect("answer");
+        assert!(answer.status().is_success() && answer.bytes().await.is_err());
+        assert_eq!(last(&cut), Some(502), "it broke off");
+    }
+
     const FOR_M: &str = r#"{"model": "m"}"#;
 
     #[cfg(unix)]
@@ -833,7 +1206,7 @@ mod tests {
             assert_eq!(answer.0, status, "{body}");
         }
         assert!(setup.seen.lock().expect("log").is_empty());
-        assert_eq!(*setup.refused.lock().expect("log"), ["dear"]);
+        assert_eq!(*setup.refused.lock().expect("log"), ["model dear"]);
         assert_eq!(setup.meter.used().model_calls, 5, "refused ones count");
         for body in [FOR_M, r#"{"model":"small"}"#] {
             let answer = post_body(&setup.gateway, "/chat/completions", &token, body).await;

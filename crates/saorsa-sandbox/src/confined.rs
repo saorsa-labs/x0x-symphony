@@ -445,9 +445,10 @@ impl Helper {
             // The kernel protects everything outside. Ended processes elsewhere
             // can answer too, so this is a reason to look again but is not
             // counted.
-            let caught = self.signal("KILL", &next).await?.len();
+            let caught = self.signal("KILL", &next).await?;
             let next_since = Instant::now();
             let newer = ProcessLook::take().await?;
+            let caught = caught.into_iter().any(|pid| !look.still_ended(&newer, pid));
             // Each look uses at least one id, so none at all, or a very long
             // look, means that the ids may have gone all the way round.
             let used = look.ids_until(&newer);
@@ -455,7 +456,7 @@ impl Helper {
             if used >= ahead {
                 ahead = (ahead * 2).min(MOST_IDS_AHEAD);
             }
-            clean_looks = if complete && inside.is_empty() && caught == 0 {
+            clean_looks = if complete && inside.is_empty() && !caught {
                 clean_looks + 1
             } else {
                 0
@@ -470,12 +471,12 @@ impl Helper {
 /// Every process id at one moment.
 struct ProcessLook {
     living: Vec<u32>,
+    /// These have ended but were not collected yet. They run nothing.
+    ended: BTreeSet<u32>,
     newest: u32,
 }
 
 impl ProcessLook {
-    /// Processes that have ended but were not collected yet are left out:
-    /// they run nothing.
     async fn take() -> Result<Self> {
         let child = Command::new("/bin/ps")
             .args(["-axo", "pid=,stat="])
@@ -496,15 +497,33 @@ impl ProcessLook {
         if !output.status.success() {
             return Err(Error::protocol("could not list processes"));
         }
-        let living = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|line| {
-                let mut fields = line.split_whitespace();
-                let pid = fields.next()?.parse().ok()?;
-                (!fields.next()?.starts_with('Z')).then_some(pid)
-            })
-            .collect();
-        Ok(Self { living, newest })
+        let mut look = Self {
+            living: Vec::new(),
+            ended: BTreeSet::new(),
+            newest,
+        };
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next().and_then(|pid| pid.parse().ok());
+            match (pid, fields.next()) {
+                (Some(pid), Some(state)) if state.starts_with('Z') => {
+                    look.ended.insert(pid);
+                }
+                (Some(pid), Some(_)) => look.living.push(pid),
+                _ => {}
+            }
+        }
+        Ok(look)
+    }
+
+    /// Whether `pid` had ended here and in a later look. Some programs never
+    /// collect theirs, so it can stay for days.
+    ///
+    /// Its id could have been collected, given to a process of the agent, and
+    /// have ended again in between. That can happen only once until the ids have
+    /// gone round, so it cannot spoil several looks in a row.
+    fn still_ended(&self, later: &Self, pid: u32) -> bool {
+        self.ended.contains(&pid) && later.ended.contains(&pid)
     }
 
     /// The ids the system will hand out next. They wrap around.
@@ -566,6 +585,35 @@ mod tests {
             }
             panic!("the agent never wrote {name}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_what_stays_ended_is_passed_over() {
+        let mut parent = Command::new("/usr/bin/perl")
+            .args(["-e", "$|=1; if($p=fork){print \"$p\\n\"; sleep 60} exit 0"])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("perl");
+        let mut line = String::new();
+        let mut output = BufReader::new(parent.stdout.take().expect("stdout"));
+        output.read_line(&mut line).await.expect("a pid");
+        let ended: u32 = line.trim().parse().expect("a pid");
+        let mut first = ProcessLook::take().await.expect("ps");
+        while !first.ended.contains(&ended) {
+            sleep(Duration::from_millis(10)).await;
+            first = ProcessLook::take().await.expect("ps");
+        }
+        assert!(!first.living.contains(&ended));
+        let second = ProcessLook::take().await.expect("ps");
+        assert!(first.still_ended(&second, ended));
+        assert!(!first.still_ended(&second, std::process::id()));
+        let before = ProcessLook {
+            living: vec![ended],
+            ended: BTreeSet::new(),
+            newest: 1,
+        };
+        assert!(!before.still_ended(&second, ended), "it ran a moment ago");
     }
 
     async fn is_running(pid: &str) -> bool {
@@ -666,6 +714,7 @@ mod tests {
     fn ids_are_counted_across_the_wrap() {
         let look = |newest| ProcessLook {
             living: Vec::new(),
+            ended: BTreeSet::new(),
             newest,
         };
         assert_eq!(look(10).ids_until(&look(15)), 5);

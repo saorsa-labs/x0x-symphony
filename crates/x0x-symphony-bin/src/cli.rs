@@ -426,7 +426,10 @@ fn format_agents(agents: &[FoundAgent], servers: &[FoundServer]) -> String {
         let state = match (&agent.program, agent.needs_model) {
             (None, _) => "not installed".to_owned(),
             (Some(program), true) => format!("{} (set a model in agents.yaml)", program.display()),
-            (Some(program), false) => program.display().to_string(),
+            (Some(program), false) => match &agent.to_do {
+                Some(why) => format!("{} ({why})", program.display()),
+                None => program.display().to_string(),
+            },
         };
         lines.push(format!("- {} [{}] {state}", agent.name, agent.title));
     }

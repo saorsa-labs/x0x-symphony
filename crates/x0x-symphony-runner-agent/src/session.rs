@@ -22,7 +22,7 @@ use x0x_symphony_runner_shell::events::BoundedEventQueue;
 
 use crate::{
     acp::{short, Acp, TurnEnd},
-    config::{AgentSpec, Protocol},
+    config::{AgentSpec, Listen, Protocol},
     discover::{find_program, Program},
     egress::Egress,
     gateway::Gateway,
@@ -66,6 +66,8 @@ pub(crate) struct Session {
     agent: Arc<AgentSpec>,
     policy: StrictPolicy,
     plan: CommandPlan,
+    /// What turns after one that went well add to the arguments.
+    later_args: Vec<String>,
     home: PrivateHome,
     gateway: Option<Gateway>,
     egress: Option<Egress>,
@@ -126,10 +128,8 @@ impl Session {
         let gateway = match &agent.model {
             Some(model) => {
                 let log = record.clone();
-                let refused: crate::gateway::OnRefusedModel = Arc::new(move |model| {
-                    log.activity(
-                        &json!({"type": "model", "model": short(model), "allowed": false}),
-                    );
+                let refused: crate::gateway::OnRefused = Arc::new(move |kind, name| {
+                    log.activity(&json!({"type": kind, kind: short(name), "allowed": false}));
                 });
                 let meter = Arc::clone(&meter);
                 let (allow, headers) = (&agent.allow, &agent.forward_headers);
@@ -146,6 +146,9 @@ impl Session {
             });
             Some(Egress::open(&agent.hosts, report).await?)
         };
+        if agent.listen == Listen::Allow {
+            policy = policy.listen();
+        }
         if let Some(gateway) = &gateway {
             policy = policy.loopback_port(gateway.door.port());
         }
@@ -179,7 +182,9 @@ impl Session {
         for (key, value) in &agent.env {
             env.insert(key.clone(), fill.apply(value));
         }
-        let args = agent.args.iter().map(|arg| fill.apply(arg)).collect();
+        let fill_all = |args: &[String]| args.iter().map(|arg| fill.apply(arg)).collect();
+        let args = fill_all(&agent.args);
+        let later_args = fill_all(&agent.later_args);
         let plan = CommandPlan::new(program.path.display().to_string(), args, workspace, env);
 
         record.activity(&job_terms(&agent, &meter));
@@ -189,6 +194,7 @@ impl Session {
             agent,
             policy,
             plan,
+            later_args,
             home,
             gateway,
             egress,
@@ -238,6 +244,8 @@ impl Session {
 
     async fn connect(&mut self) -> Result<()> {
         let workspace = self.plan.cwd.display().to_string();
+        let model = self.agent.model.as_ref().map(|model| model.id.as_str());
+        let model = model.filter(|_| self.agent.choose_model);
         let Some(running) = &mut self.running else {
             return Err(Error::Protocol("it is not running".to_owned()));
         };
@@ -246,7 +254,7 @@ impl Session {
             input: Some(input),
         }) = running.talk.take()
         {
-            let acp = timeout(START_LIMIT, Acp::connect(output, input, &workspace))
+            let acp = timeout(START_LIMIT, Acp::connect(output, input, &workspace, model))
                 .await
                 .map_err(|_elapsed| {
                     Error::Protocol("it was not ready within a minute".to_owned())
@@ -272,6 +280,9 @@ impl Session {
         }
         if self.agent.protocol == Protocol::Lines {
             self.launch().await?;
+        }
+        if let Some(gateway) = &self.gateway {
+            gateway.last_answer.send_replace(None);
         }
         let limit = self.agent.turn_timeout();
         let mut sign_in = self
@@ -371,6 +382,19 @@ impl Session {
                 watched = running.child.helper_answers().await;
             }
         }
+        // Some agents print the error and say that all went well.
+        let failure = self
+            .gateway
+            .as_ref()
+            .and_then(|gateway| *gateway.last_answer.borrow())
+            .filter(|status| !status.is_success());
+        if let (Some(status), TurnStatus::Succeeded) = (failure, &end.status) {
+            end.status = TurnStatus::Failed;
+            end.summary = format!(
+                "the agent's last request to its model failed ({status}). {}",
+                end.summary
+            );
+        }
         // The gateway may have learnt it only from this turn's last request.
         let sign_in = self
             .gateway
@@ -399,6 +423,11 @@ impl Session {
         }
         if self.over {
             self.close_doors().await;
+        }
+        if succeeded {
+            // Only now is there something to go on from. This empties the list,
+            // so that they are added once.
+            self.plan.args.append(&mut self.later_args);
         }
         match self.stop_agent().await {
             StopReport::NotConfirmed { reason } if succeeded => Ok(TurnEnd {
@@ -499,6 +528,7 @@ fn job_terms(agent: &AgentSpec, meter: &Meter) -> Value {
         "tokens": agent.job.tokens,
         "models": models,
         "hosts": agent.hosts,
+        "may_open_ports": agent.listen == Listen::Allow,
         "permissions": agent.permissions,
         "used_before": {
             "running_ms": used.running_ms,
@@ -518,7 +548,9 @@ pub(crate) fn check_ready(name: &str, agent: &AgentSpec) -> Result<Program> {
             "is not set. Run `x0x-symphony agents` to see the model servers on this machine, then add url and id to agents.yaml",
         ));
     }
-    find_program(name, agent)
+    let program = find_program(name, agent)?;
+    agent.check_allowed(name)?;
+    Ok(program)
 }
 
 /// What the agent may touch: its workspace, its private home, its own program
