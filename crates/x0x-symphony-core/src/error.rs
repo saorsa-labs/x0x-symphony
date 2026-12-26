@@ -44,6 +44,11 @@ pub enum SymphonyError {
     #[error("tracker error: {0}")]
     Tracker(String),
 
+    /// The tracker could not be reached. Nothing is known to be wrong with the
+    /// request, so the same one may succeed later.
+    #[error("tracker unavailable: {0}")]
+    Unavailable(String),
+
     /// Operation is not supported by this implementation.
     #[error("unsupported operation: {0}")]
     Unsupported(String),
@@ -91,6 +96,21 @@ impl SymphonyError {
             field,
             message: message.into(),
         }
+    }
+
+    /// Whether the same request may succeed later without anything else changing.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use x0x_symphony_core::SymphonyError;
+    ///
+    /// assert!(SymphonyError::Unavailable("connection refused".into()).is_unavailable());
+    /// assert!(!SymphonyError::Tracker("issue is not claimable".into()).is_unavailable());
+    /// ```
+    #[must_use]
+    pub const fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
     }
 
     /// Build an unsupported-operation error.

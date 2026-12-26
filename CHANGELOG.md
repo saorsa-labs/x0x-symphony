@@ -32,6 +32,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `x0x-symphonyd` no longer ends when `x0xd` cannot be reached for a while, for
+  example during a restart or an upgrade. It waits, and hands over finished work
+  when `x0xd` is back. If another agent has taken the issue over by then, the
+  workspace is kept and nothing is handed over. `SymphonyError::Unavailable` and
+  `Resolution::ClaimLost` are new.
+- A claim is no longer taken for missing while `x0xd` is still restoring its
+  stores after a restart.
+- An outage during an approval check no longer blocks the issue for good. The
+  claim is given back and the check is repeated; nothing is dispatched until the
+  signature is verified.
+- A malformed signature counts as invalid, instead of as a failure of `x0xd`.
 - An error from a runner no longer ends `x0x-symphonyd`. The attempt fails, its
   reason is saved in `stderr.log` in the proof folder, and the issue is blocked
   once its retries are used up.
