@@ -294,7 +294,29 @@ impl Session {
                 Ok(explain(why, limit))
             }
         };
+        let end = self.explain_missing_model(end);
         self.finish_turn(end).await
+    }
+
+    /// Agents rarely say why their model did not answer. The gateway may know.
+    fn explain_missing_model(&self, end: Result<TurnEnd>) -> Result<TurnEnd> {
+        // Taken, so that it cannot explain a later turn.
+        let problem = self
+            .gateway
+            .as_ref()
+            .and_then(|gateway| gateway.model_problem.send_replace(None));
+        let Some(problem) = problem else {
+            return end;
+        };
+        let mut end = end.unwrap_or_else(|error| TurnEnd {
+            status: TurnStatus::Failed,
+            summary: error.to_string(),
+            usage: UsageReport::new(),
+        });
+        if matches!(end.status, TurnStatus::Failed | TurnStatus::TimedOut) {
+            end.summary = format!("{problem}. The agent's turn ended with: {}", end.summary);
+        }
+        Ok(end)
     }
 
     /// Look again at a turn that the agent says has ended.

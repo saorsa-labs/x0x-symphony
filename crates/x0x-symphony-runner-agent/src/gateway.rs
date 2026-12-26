@@ -18,6 +18,7 @@ use tokio::{sync::watch, time::timeout};
 use crate::{
     config::{is_loopback, is_plain_path, ModelSpec},
     credential::{Secret, SignIn},
+    discover::read_models,
     door::{new_token, same_token, Door},
     Error, Result,
 };
@@ -27,6 +28,9 @@ const REQUEST_LIMIT: Duration = Duration::from_mins(1);
 const ERROR_LIMIT: Duration = Duration::from_secs(10);
 const HEAD_LIMIT: Duration = Duration::from_secs(10);
 const LARGEST_ERROR: usize = 64 * 1024;
+const LIST_LIMIT: Duration = Duration::from_secs(10);
+/// How many of a server's models to name when the wanted one is missing.
+const MODELS_TO_NAME: usize = 20;
 const CONNECT_LIMIT: Duration = Duration::from_secs(15);
 /// A model on this machine may have to load from disk before its first word.
 const SILENCE_LIMIT: Duration = Duration::from_mins(15);
@@ -38,16 +42,21 @@ pub(crate) struct Gateway {
     pub(crate) token: String,
     /// Set once the upstream or the sign-in file says the owner must sign in.
     pub(crate) sign_in_problem: watch::Sender<Option<String>>,
+    /// Set while the owner's model seems to be missing. Not proof that the turn
+    /// has failed: an agent may try another request, and that may work.
+    pub(crate) model_problem: watch::Sender<Option<String>>,
 }
 
 struct Rules {
     token: String,
     upstream: String,
+    model: String,
     allow: BTreeSet<String>,
     forward_headers: BTreeSet<String>,
     sign_in: SignIn,
     client: reqwest::Client,
-    problem: watch::Sender<Option<String>>,
+    sign_in_problem: watch::Sender<Option<String>>,
+    model_problem: watch::Sender<Option<String>>,
 }
 
 impl Gateway {
@@ -67,9 +76,11 @@ impl Gateway {
         }
         let token = new_token();
         let sign_in_problem = watch::channel(None).0;
+        let model_problem = watch::channel(None).0;
         let rules = Arc::new(Rules {
             token: token.clone(),
             upstream: model.url.trim_end_matches('/').to_owned(),
+            model: model.id.clone(),
             allow: allow.clone(),
             forward_headers: forward_headers
                 .iter()
@@ -77,7 +88,8 @@ impl Gateway {
                 .collect(),
             sign_in: model.sign_in.clone(),
             client: client.build()?,
-            problem: sign_in_problem.clone(),
+            sign_in_problem: sign_in_problem.clone(),
+            model_problem: model_problem.clone(),
         });
         let door = Door::open(move |stream| {
             let rules = Arc::clone(&rules);
@@ -98,6 +110,7 @@ impl Gateway {
             door,
             token,
             sign_in_problem,
+            model_problem,
         })
     }
 
@@ -153,11 +166,12 @@ impl Rules {
                 "the request is too large, too slow or was cut off",
             );
         };
+        let body = body.to_bytes();
         let mut upstream = self
             .client
             .request(method, format!("{}{path}", self.upstream))
             .headers(headers)
-            .body(body.to_bytes());
+            .body(body.clone());
         if let Some(secret) = &secret {
             upstream = upstream.bearer_auth(secret.reveal());
         }
@@ -174,7 +188,24 @@ impl Rules {
             return refusal(status, "the model refused the sign-in");
         }
         if !status.is_success() {
-            return error_answer(answer, secret.as_ref()).await;
+            let retry = answer.headers().get(header::RETRY_AFTER).cloned();
+            let text = error_text(answer, secret.as_ref()).await;
+            // Before the agent hears of it, so that the owner learns the reason
+            // even if the agent gives up at once.
+            if let Some(missing) = self
+                .missing_model(status, &text, &body, secret.as_ref())
+                .await
+            {
+                self.model_problem.send_replace(Some(missing));
+            }
+            let mut response = answer_with(status, text);
+            if let Some(retry) = retry {
+                response.headers_mut().insert(header::RETRY_AFTER, retry);
+            }
+            return response;
+        }
+        if self.model_problem.borrow().is_some() && self.asks_for_model(&body) {
+            self.model_problem.send_replace(None);
         }
         let mut response = Response::builder().status(status);
         if let Some(headers) = response.headers_mut() {
@@ -214,7 +245,50 @@ impl Rules {
     }
 
     fn report(&self, problem: &str) {
-        self.problem.send_replace(Some(problem.to_owned()));
+        self.sign_in_problem.send_replace(Some(problem.to_owned()));
+    }
+
+    /// Whether a request is for the owner's model. An agent can name another.
+    fn asks_for_model(&self, request: &[u8]) -> bool {
+        serde_json::from_slice::<serde_json::Value>(request)
+            .is_ok_and(|request| request["model"] == self.model)
+    }
+
+    /// What to tell the owner if this error means that their model does not
+    /// exist. Servers word it differently, so their own list decides where
+    /// there is one.
+    async fn missing_model(
+        &self,
+        status: StatusCode,
+        error: &str,
+        request: &[u8],
+        secret: Option<&Secret>,
+    ) -> Option<String> {
+        let model = &self.model;
+        let not_found = status == StatusCode::NOT_FOUND;
+        // Some servers say 400, but that has many other reasons.
+        let named = status == StatusCode::BAD_REQUEST && error.contains(model);
+        if !(not_found || named) || !self.asks_for_model(request) {
+            return None;
+        }
+        let mut ask = self.client.get(format!("{}/models", self.upstream));
+        if let Some(secret) = secret {
+            ask = ask.bearer_auth(secret.reveal());
+        }
+        let offered = timeout(LIST_LIMIT, read_models(ask)).await.ok().flatten();
+        let text = match offered {
+            Some(offered) if offered.contains(model) => return None,
+            Some(offered) => format!(
+                "the model server has no model \"{model}\". {}. Set model.id for this agent in agents.yaml",
+                name_models(&offered)
+            ),
+            None if not_found => format!(
+                "the model server answered \"not found\" for the model \"{model}\". \
+                 Check model.id and model.url for this agent in agents.yaml"
+            ),
+            None => return None,
+        };
+        Some(hide(text, secret))
     }
 }
 
@@ -250,14 +324,31 @@ fn copy_answer_headers(from: &HeaderMap, to: &mut HeaderMap) {
     }
 }
 
-/// Pass on an error, without the sign-in in case the upstream repeated it.
-async fn error_answer(answer: reqwest::Response, secret: Option<&Secret>) -> Response<Body> {
-    let status = answer.status();
+fn name_models(offered: &[String]) -> String {
+    if offered.is_empty() {
+        return "It offers none".to_owned();
+    }
+    let named = offered[..offered.len().min(MODELS_TO_NAME)].join(", ");
+    match offered.len().saturating_sub(MODELS_TO_NAME) {
+        0 => format!("It offers: {named}"),
+        more => format!("It offers: {named} and {more} more"),
+    }
+}
+
+/// Take the sign-in out, in case the upstream repeated it.
+fn hide(text: String, secret: Option<&Secret>) -> String {
+    match secret {
+        Some(secret) => text.replace(secret.reveal(), "[hidden]"),
+        None => text,
+    }
+}
+
+/// What an error says, without the sign-in.
+async fn error_text(answer: reqwest::Response, secret: Option<&Secret>) -> String {
     let readable = answer
         .headers()
         .get(header::CONTENT_ENCODING)
         .is_none_or(|value| value == "identity");
-    let retry = answer.headers().get(header::RETRY_AFTER).cloned();
     let mut text = Vec::new();
     let mut parts = answer.bytes_stream();
     let read = async {
@@ -273,14 +364,7 @@ async fn error_answer(answer: reqwest::Response, secret: Option<&Secret>) -> Res
     if !whole || !readable || text.len() > LARGEST_ERROR {
         "the model returned an error".clone_into(&mut text);
     }
-    if let Some(secret) = secret {
-        text = text.replace(secret.reveal(), "[hidden]");
-    }
-    let mut response = answer_with(status, text);
-    if let Some(retry) = retry {
-        response.headers_mut().insert(header::RETRY_AFTER, retry);
-    }
-    response
+    hide(text, secret)
 }
 
 fn refusal(status: StatusCode, message: &str) -> Response<Body> {
@@ -316,6 +400,9 @@ mod tests {
 
     const REAL: &str = "made-up-real-token";
 
+    /// Between the answer to most requests and the one to `GET /v1/models`.
+    const SPLIT: &str = "<then>";
+
     /// A stand-in model server: records requests, gives the same raw answer.
     async fn upstream(answer: String) -> (String, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
@@ -323,12 +410,17 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
         tokio::spawn(async move {
+            let (other, list) = answer.split_once(SPLIT).unwrap_or((&answer, &answer));
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request = vec![0; 65_536];
                 let size = stream.read(&mut request).await.unwrap_or(0);
-                log.lock()
-                    .expect("log")
-                    .push(String::from_utf8_lossy(&request[..size]).into_owned());
+                let request = String::from_utf8_lossy(&request[..size]).into_owned();
+                let answer = if request.starts_with("GET /v1/models ") {
+                    list
+                } else {
+                    other
+                };
+                log.lock().expect("log").push(request);
                 let _ = stream.write_all(answer.as_bytes()).await;
             }
         });
@@ -491,6 +583,102 @@ mod tests {
             .await
             .1
             .contains(REAL));
+    }
+
+    /// A model server that has the models in `list`, or gives no list, and
+    /// answers `status` to everything else.
+    #[cfg(unix)]
+    async fn setup_with_models(status: &str, error: &str, list: Option<&str>) -> Setup {
+        let list = list.map_or_else(
+            || reply("404 Not Found", "", "no such page"),
+            |list| reply("200 OK", "", list),
+        );
+        setup(format!("{}{SPLIT}{list}", reply(status, "", error))).await
+    }
+
+    #[cfg(unix)]
+    async fn problem_after(setup: &Setup, body: &'static str) -> Option<String> {
+        let answer = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .post(format!("{}/chat/completions", setup.gateway.url()))
+            .bearer_auth(&setup.gateway.token)
+            .body(body)
+            .send()
+            .await
+            .expect("answer");
+        let _ = answer.text().await;
+        setup.gateway.model_problem.borrow().clone()
+    }
+
+    #[cfg(unix)]
+    const FOR_M: &str = r#"{"model": "m"}"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_model_is_named_with_those_on_offer() {
+        let list = format!(r#"{{"data": [{{"id": "a"}}, {{"id": "b\u0007{REAL}"}}, {{}}]}}"#);
+        let setup = setup_with_models("404 Not Found", "?", Some(&list)).await;
+        let problem = problem_after(&setup, FOR_M).await.expect("problem");
+        assert!(
+            problem.contains("no model \"m\". It offers: a, b[hidden]. Set model.id"),
+            "{problem}"
+        );
+        let seen = setup.seen.lock().expect("log")[1].to_ascii_lowercase();
+        assert!(seen.starts_with("get /v1/models http/1.1"), "{seen}");
+
+        // Some servers say 400 instead.
+        let setup = setup_with_models("400 Bad Request", "m: unknown", Some(&list)).await;
+        assert!(problem_after(&setup, FOR_M).await.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_a_list_only_the_answer_is_reported() {
+        let setup = setup_with_models("404 Not Found", "?", None).await;
+        let problem = problem_after(&setup, FOR_M).await.expect("problem");
+        assert!(
+            problem.contains("\"not found\" for the model \"m\""),
+            "{problem}"
+        );
+        let setup = setup_with_models("400 Bad Request", "m: too long", None).await;
+        assert_eq!(problem_after(&setup, FOR_M).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn other_errors_are_not_blamed_on_the_model() {
+        let (with, without) = (r#"{"data":[{"id":"m"}]}"#, r#"{"data":[{"id":"a"}]}"#);
+        for (status, error, list, body) in [
+            ("404 Not Found", "no such page", with, FOR_M),
+            ("404 Not Found", "?", without, r#"{"model": "other"}"#),
+            ("404 Not Found", "?", without, "{}"),
+            ("400 Bad Request", "too long", without, FOR_M),
+            ("500 Internal Server Error", "m", without, FOR_M),
+        ] {
+            let setup = setup_with_models(status, error, Some(list)).await;
+            assert_eq!(problem_after(&setup, body).await, None, "{status} {error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_that_answers_is_not_missing() {
+        let setup = setup(reply("200 OK", "", "hello")).await;
+        let missing = Some("missing".to_owned());
+        setup.gateway.model_problem.send_replace(missing.clone());
+        let other = r#"{"model": "other"}"#;
+        assert_eq!(problem_after(&setup, other).await, missing);
+        assert_eq!(problem_after(&setup, FOR_M).await, None);
+    }
+
+    #[test]
+    fn a_long_list_is_cut() {
+        let many: Vec<String> = (0..25).map(|n| format!("m{n}")).collect();
+        let text = name_models(&many);
+        assert!(text.ends_with("m18, m19 and 5 more"), "{text}");
+        assert_eq!(name_models(&[]), "It offers none");
     }
 
     #[cfg(unix)]

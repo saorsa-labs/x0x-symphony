@@ -17,7 +17,9 @@ use crate::{
 };
 
 const SERVER_LIMIT: Duration = Duration::from_millis(300);
-const LARGEST_LIST: usize = 64 * 1024;
+const LARGEST_LIST: usize = 1024 * 1024;
+/// Some servers use the path of a file as the name.
+const LONGEST_NAME: usize = 1024;
 /// Prefixes that hold far more than one program.
 const SHARED_PREFIXES: &[&str] = &["/usr", "/usr/local", "/opt/homebrew", "/opt", "/"];
 
@@ -226,7 +228,15 @@ async fn ask_server(client: &reqwest::Client, url: &str) -> Option<FoundServer> 
     if !is_loopback(&reqwest::Url::parse(url).ok()?) {
         return None;
     }
-    let answer = client.get(format!("{url}/models")).send().await.ok()?;
+    Some(FoundServer {
+        url: url.to_owned(),
+        models: read_models(client.get(format!("{url}/models"))).await?,
+    })
+}
+
+/// The model names in the answer to `request`, if it is a list of models.
+pub(crate) async fn read_models(request: reqwest::RequestBuilder) -> Option<Vec<String>> {
+    let answer = request.send().await.ok()?;
     if !answer.status().is_success() {
         return None;
     }
@@ -244,12 +254,10 @@ async fn ask_server(client: &reqwest::Client, url: &str) -> Option<FoundServer> 
         .as_array()?
         .iter()
         .filter_map(|model| model.get("id")?.as_str())
-        .map(|id| id.chars().filter(|c| !c.is_control()).take(200).collect())
+        .map(|id| id.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|id| id.len() <= LONGEST_NAME)
         .collect();
-    Some(FoundServer {
-        url: url.to_owned(),
-        models,
-    })
+    Some(models)
 }
 
 #[cfg(all(test, unix))]

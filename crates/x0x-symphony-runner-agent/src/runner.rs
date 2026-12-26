@@ -20,7 +20,7 @@ use tokio::{
 };
 use x0x_symphony_core::{
     CheckOutcome, EventStream, Prompt, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind,
-    SessionContext, SessionHandle, SessionId, SymphonyError, TurnOutcome, UsageReport,
+    SessionContext, SessionHandle, SessionId, SymphonyError, TurnOutcome, TurnStatus, UsageReport,
 };
 use x0x_symphony_runner_shell::{
     events::{BoundedEventQueue, SharedReceiverStream},
@@ -160,6 +160,12 @@ impl AgentRunner {
         let mut usage = end.usage;
         usage.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         *lock(&entry.usage) = usage.clone();
+        if matches!(end.status, TurnStatus::Failed | TurnStatus::TimedOut) {
+            // Only errors are saved with the proof, and the owner needs the reason.
+            entry
+                .record
+                .event(RunnerEventKind::Error, end.summary.clone());
+        }
         entry
             .record
             .event(RunnerEventKind::TurnCompleted, end.summary.clone());
