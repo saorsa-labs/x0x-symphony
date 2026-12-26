@@ -24,7 +24,7 @@ use tokio::{
 use tracing::warn;
 use x0x_symphony_core::{
     Hook, HookEnv, HookOutcome, HookStatus, Issue, IssueId, IssueState, RefusedWorkspace,
-    Workspace, WorkspaceHandle, WorkspaceScan,
+    SymphonyError, Workspace, WorkspaceHandle, WorkspaceScan,
 };
 
 use crate::{
@@ -33,12 +33,17 @@ use crate::{
         validate_existing_workspace_path,
     },
     error::{Error, Result},
+    project::Project,
 };
 
 const DEFAULT_HOOK_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 const HOOK_OUTPUT_TIMEOUT_DRAIN_MS: u64 = 1_000;
 const BASH_PATH: &str = "/bin/bash";
 const ORPHAN_QUARANTINE_DIR: &str = ".orphaned";
+/// Copies of a project that are not finished yet.
+const STAGING_DIR: &str = ".staging";
+/// The commit each job started from, where the agent cannot change it.
+const STARTS_DIR: &str = ".starts";
 // POSIX keeps environment names comfortably within one path-component-sized
 // boundary. Values intentionally rely on the platform's total env-size limit.
 const MAX_HOOK_ENV_NAME_BYTES: usize = 255;
@@ -51,6 +56,7 @@ pub struct Config {
     root: PathBuf,
     sensitive_env_allowlist: BTreeSet<String>,
     hook_output_limit_bytes: usize,
+    project: Option<Project>,
 }
 
 impl Config {
@@ -61,6 +67,7 @@ impl Config {
             root: root.into(),
             sensitive_env_allowlist: BTreeSet::new(),
             hook_output_limit_bytes: DEFAULT_HOOK_OUTPUT_LIMIT_BYTES,
+            project: None,
         }
     }
 
@@ -89,6 +96,13 @@ impl Config {
     #[must_use]
     pub fn with_sensitive_env(mut self, name: impl Into<String>) -> Self {
         self.sensitive_env_allowlist.insert(name.into());
+        self
+    }
+
+    /// Start every job from a copy of `project` instead of an empty folder.
+    #[must_use]
+    pub fn with_project(mut self, project: Project) -> Self {
+        self.project = Some(project);
         self
     }
 
@@ -130,10 +144,13 @@ impl Manager {
     /// # Errors
     ///
     /// Returns [`Error`] when the root cannot be created, canonicalized, or
-    /// verified as a directory.
-    pub fn new(config: Config) -> Result<Self> {
+    /// verified as a directory, or when jobs cannot start from the project.
+    pub fn new(mut config: Config) -> Result<Self> {
         ensure_workspace_root(config.root())?;
         let root = canonicalize_root(config.root())?;
+        if let Some(project) = config.project.take() {
+            config.project = Some(project.checked(&root)?);
+        }
         warn_if_broader_workspace_root_permissions(&root);
         Ok(Self { config, root })
     }
@@ -160,20 +177,76 @@ impl Manager {
         Ok(deterministic_path(&self.root, &sanitized))
     }
 
-    /// Create or reuse a workspace for an issue.
+    /// Create or reuse a workspace for an issue. A new one starts as a copy of
+    /// the configured project, if there is one.
     ///
     /// # Errors
     ///
     /// Returns [`Error`] when the identifier is unsafe, the existing path is not
-    /// a contained direct child directory, or directory creation fails.
+    /// a contained direct child directory, directory creation fails, or the
+    /// project cannot be copied.
     pub fn create_for_issue(&self, issue: &Issue) -> Result<WorkspaceHandle> {
-        let path = self.issue_path(&issue.identifier)?;
-        let (created_now, canonical_path) = self.create_or_reuse_directory(&path)?;
-        Ok(WorkspaceHandle::new(
-            issue.id.clone(),
-            canonical_path,
-            created_now,
-        ))
+        let name = sanitize_issue_identifier(&issue.identifier)?;
+        let path = deterministic_path(&self.root, &name);
+        let record = self.root.join(STARTS_DIR).join(name.as_str());
+        let is_new =
+            fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        if is_new {
+            remove_if_present(&record, |path| fs::remove_file(path))?;
+        }
+        let (created_now, canonical_path) = match &self.config.project {
+            Some(project) if is_new => {
+                self.start_from(project, &path, name.as_str(), &record)?;
+                (true, self.validate_existing_directory(&path)?)
+            }
+            _ => self.create_or_reuse_directory(&path)?,
+        };
+        let mut handle = WorkspaceHandle::new(issue.id.clone(), canonical_path, created_now);
+        handle.start_commit = read_start(&record)?;
+        Ok(handle)
+    }
+
+    /// Copy `project` to `path`. The copy is made elsewhere and moved into place
+    /// when it is complete, so that a crash cannot leave half of one.
+    fn start_from(&self, project: &Project, path: &Path, name: &str, record: &Path) -> Result<()> {
+        self.ensure_own_dir(STARTS_DIR)?;
+        let staging = self.ensure_own_dir(STAGING_DIR)?.join(name);
+        remove_if_present(&staging, |path| fs::remove_dir_all(path))?;
+        create_dir_private(&staging).map_err(|source| Error::CreateDir {
+            path: staging.clone(),
+            source,
+        })?;
+        let made = project.copy_into(&staging).and_then(|commit| {
+            fs::write(record, commit).map_err(|source| Error::StartRecord {
+                path: record.to_path_buf(),
+                source,
+            })?;
+            fs::rename(&staging, path).map_err(|source| Error::MoveDir {
+                from: staging.clone(),
+                to: path.to_path_buf(),
+                source,
+            })
+        });
+        if made.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        made
+    }
+
+    /// A folder under the root for the manager itself. Issues cannot have its
+    /// name, because it starts with a dot.
+    fn ensure_own_dir(&self, name: &str) -> Result<PathBuf> {
+        let path = self.root.join(name);
+        match create_dir_private(&path) {
+            Err(source) if source.kind() != io::ErrorKind::AlreadyExists => {
+                Err(Error::CreateDir { path, source })
+            }
+            // A link here could lead out of the root.
+            _ if !fs::symlink_metadata(&path).is_ok_and(|about| about.is_dir()) => {
+                Err(Error::NotDirectory { path })
+            }
+            _ => Ok(path),
+        }
     }
 
     /// Re-check a workspace handle against this manager's root.
@@ -244,10 +317,13 @@ impl Manager {
         match fs::symlink_metadata(&handle.path) {
             Ok(_metadata) => {
                 let canonical = self.validate_handle(&handle)?;
+                let name = file_name_utf8(&canonical)?;
                 fs::remove_dir_all(&canonical).map_err(|source| Error::RemoveDir {
                     path: canonical,
                     source,
                 })?;
+                let record = self.root.join(STARTS_DIR).join(name);
+                remove_if_present(&record, |path| fs::remove_file(path))?;
                 Ok(CleanupDecision::Removed)
             }
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
@@ -286,9 +362,10 @@ impl Manager {
 
     /// Scan the workspace root for containment-valid issue workspace directories.
     ///
-    /// The reserved `.orphaned` quarantine tree is skipped so repeated orphan
-    /// sweeps are idempotent. Other entries with invalid names, symlink escapes,
-    /// aliasing, or non-directory metadata are returned as refused scan entries.
+    /// The manager's own folders, such as the `.orphaned` quarantine tree, are
+    /// skipped, so repeated orphan sweeps are idempotent. Other entries with
+    /// invalid names, symlink escapes, aliasing, or non-directory metadata are
+    /// returned as refused scan entries.
     ///
     /// # Errors
     ///
@@ -329,7 +406,7 @@ impl Manager {
                 }
             };
 
-            if name == ORPHAN_QUARANTINE_DIR {
+            if [ORPHAN_QUARANTINE_DIR, STAGING_DIR, STARTS_DIR].contains(&name.as_str()) {
                 continue;
             }
 
@@ -808,7 +885,13 @@ impl Workspace for Manager {
     }
 
     async fn create(&self, issue: &Issue) -> x0x_symphony_core::Result<WorkspaceHandle> {
-        self.create_for_issue(issue).map_err(Error::into_core)
+        let manager = self.clone();
+        let issue = issue.clone();
+        // Copying a project can take seconds.
+        tokio::task::spawn_blocking(move || manager.create_for_issue(&issue))
+            .await
+            .map_err(|error| SymphonyError::Workspace(error.to_string()))?
+            .map_err(Error::into_core)
     }
 
     async fn run_hook(&self, hook: &Hook, env: &HookEnv) -> x0x_symphony_core::Result<HookOutcome> {
@@ -845,6 +928,28 @@ impl Workspace for Manager {
         self.destroy_workspace(handle)
             .map(|_decision| ())
             .map_err(Error::into_core)
+    }
+}
+
+/// Remove `path` with `remove`, if it exists.
+fn remove_if_present(path: &Path, remove: fn(&Path) -> io::Result<()>) -> Result<()> {
+    match remove(path) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(Error::RemoveDir {
+            path: path.to_path_buf(),
+            source,
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn read_start(record: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(record) {
+        Ok(commit) => Ok(Some(commit)),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::StartRecord {
+            path: record.to_path_buf(),
+            source,
+        }),
     }
 }
 

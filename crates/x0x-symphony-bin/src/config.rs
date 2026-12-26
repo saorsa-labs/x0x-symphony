@@ -134,6 +134,8 @@ pub struct PollingConfig {
 pub struct WorkspaceConfig {
     /// Expanded workspace root path.
     pub root: PathBuf,
+    /// Project in the owner's `agents.yaml` that every job starts from a copy of.
+    pub project: Option<String>,
 }
 
 /// Lifecycle hook configuration parsed from the workflow file.
@@ -494,7 +496,8 @@ fn parse_workspace(
             return None;
         }
     };
-    Some(WorkspaceConfig { root })
+    let project = optional_string(workspace, "workspace.project", problems);
+    Some(WorkspaceConfig { root, project })
 }
 
 fn parse_hooks(root: &Map<String, Value>, problems: &mut Vec<String>) -> Option<HooksConfig> {

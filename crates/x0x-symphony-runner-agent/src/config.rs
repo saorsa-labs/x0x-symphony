@@ -31,6 +31,9 @@ pub struct AgentsConfig {
     /// Folders with ordinary tools, readable by every agent when they exist.
     #[serde(default)]
     pub tool_folders: Vec<PathBuf>,
+    /// Projects that jobs may start from, by name. A workflow can only name one.
+    #[serde(default)]
+    pub projects: BTreeMap<String, ProjectSpec>,
     /// Whether a workflow's hooks may run. They run outside the sandbox, with
     /// everything the owner's account can do.
     #[serde(default)]
@@ -38,6 +41,22 @@ pub struct AgentsConfig {
     /// Where to look for local model servers.
     #[serde(default)]
     pub model_servers: Vec<String>,
+}
+
+/// A folder on this machine that jobs start from a copy of.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectSpec {
+    /// The top folder of a git repository.
+    pub folder: PathBuf,
+    /// How many of the last commits the copy gets. 0 leaves the history out,
+    /// for a repository with old secrets in it.
+    #[serde(default = "default_history")]
+    pub history: u32,
+}
+
+const fn default_history() -> u32 {
+    50
 }
 
 /// How to talk to an agent.
@@ -169,8 +188,35 @@ impl AgentsConfig {
         for (name, agent) in &mut config.agents {
             agent.prepare(name)?;
         }
+        for (name, project) in &mut config.projects {
+            project.folder = expand(&project.folder);
+            if !project.folder.is_absolute() {
+                return Err(Error::config(
+                    format!("projects.{name}.folder"),
+                    "must be a full path",
+                ));
+            }
+        }
         expand_all(&mut config.tool_folders);
         Ok(config)
+    }
+
+    /// The project that a workflow names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the owner has not added it.
+    pub fn project(&self, name: &str) -> Result<&ProjectSpec> {
+        self.projects.get(name).ok_or_else(|| {
+            let known: Vec<&str> = self.projects.keys().map(String::as_str).collect();
+            Error::config(
+                "workspace.project",
+                format!(
+                    "no project is called {name:?} in {AGENTS_FILE}; known: {}",
+                    known.join(", ")
+                ),
+            )
+        })
     }
 
     /// Check the shape of a workflow's `runner:` block, without knowing which
@@ -481,6 +527,18 @@ mod tests {
             config.agents["pi"].model.is_none(),
             "no model may be assumed"
         );
+    }
+
+    #[test]
+    fn a_project_needs_a_full_path() {
+        let read = |project: &str| {
+            AgentsConfig::from_owner_yaml(&format!("projects: {{app: {{{project}}}}}"))
+        };
+        let config = read("folder: /code/app").expect("owner file");
+        assert_eq!(config.project("app").expect("app").history, 50);
+        for wrong in ["folder: code/app", "history: 5", "folder: /a, hooks: true"] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]
