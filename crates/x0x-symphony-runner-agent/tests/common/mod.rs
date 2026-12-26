@@ -273,7 +273,7 @@ pub async fn model_server(model: Arc<Model>) -> String {
             if prompt == "too long" {
                 return (
                     400,
-                    full(&json!({"error": "/models/kestrel has 10 tokens"})),
+                    full(&json!({"error": "/models/kestrel: 25 tokens exceed the context size of 10"})),
                 );
             }
             if body["stream"] == false {

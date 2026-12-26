@@ -29,6 +29,7 @@ use super::{
 use crate::{
     credential::SignIn,
     door::{same_token, Door},
+    gateway::error_text,
     usage::UsageScan,
     Error, Result,
 };
@@ -54,6 +55,9 @@ const MOST_WAITING: usize = 4;
 
 /// What a friend is told when the time of the loan is over.
 pub(crate) const ENDED: &str = "this loan has ended";
+
+/// In the words of `OpenAI`, which agents know.
+const TOO_LONG: &str = "the request is too long: it exceeds the context window of the lent model";
 
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
@@ -227,6 +231,7 @@ impl Service {
             .client
             .post(format!("{}/chat/completions", self.lent.server))
             .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT_ENCODING, "identity")
             .body(asked.body);
         let key = self.lent.sign_in.read().await.map_err(|error| {
             work.charge.tokens = Some(0);
@@ -240,14 +245,23 @@ impl Service {
             Ok(answer) if answer.status().is_success() => answer,
             Ok(answer) => {
                 // Its text can hold paths, so the friend gets our own.
+                // An agent that reads that its request is too long can shorten
+                // it and try again.
                 let status = answer.status();
                 tracing::warn!(%status, "a lent model's server refused a request");
                 work.charge.tokens = Some(0);
-                if status == StatusCode::BAD_REQUEST || status == StatusCode::PAYLOAD_TOO_LARGE {
-                    let why = "the lent model does not accept this request. It may be too long";
-                    return Err((StatusCode::BAD_REQUEST, why.to_owned()));
-                }
-                return Err(away());
+                let why = match status {
+                    StatusCode::PAYLOAD_TOO_LARGE => TOO_LONG,
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                        if is_too_long(&error_text(answer, None).await) {
+                            TOO_LONG
+                        } else {
+                            "the lent model does not accept this request"
+                        }
+                    }
+                    _ => return Err(away()),
+                };
+                return Err((StatusCode::BAD_REQUEST, why.to_owned()));
             }
             Err(error) => {
                 if error.is_connect() {
@@ -325,6 +339,27 @@ async fn skip(body: Incoming) {
     .await;
 }
 
+/// Whether a model server says that a request does not fit. Each one has its own
+/// words for it.
+fn is_too_long(error: &str) -> bool {
+    let error = error.to_lowercase();
+    let words = [
+        "context size",
+        "context length",
+        "context_length",
+        "context_size",
+        "context window",
+        "input is too long",
+        "input too long",
+        "prompt is too long",
+        "prompt too long",
+        "request too long",
+        "maximum number of tokens",
+        "too many tokens",
+    ];
+    words.iter().any(|phrase| error.contains(phrase))
+}
+
 fn refusal(status: StatusCode, why: &str) -> Response<Body> {
     let error = json!({"error": {"message": why, "type": "lender"}});
     let mut response = reply(status, error.to_string());
@@ -367,6 +402,28 @@ mod tests {
     use super::*;
     use crate::lending::DayLimits;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn servers_say_in_many_ways_that_a_request_is_too_long() {
+        for error in [
+            "request (25301 tokens) exceeds the available context size (8192 tokens)",
+            "This model's maximum context length is 8192 tokens",
+            "tokens to keep from the initial prompt is greater than the context length",
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            r#"{"error":{"type":"exceed_context_size_error"}}"#,
+            "The input token count (9) exceeds the maximum number of tokens allowed (5)",
+            "Prompt too long; exceeded max context length by 5 tokens",
+        ] {
+            assert!(is_too_long(error), "{error}");
+        }
+        for error in [
+            "",
+            "tools[0].name: string too long",
+            "Unexpected token at 5",
+        ] {
+            assert!(!is_too_long(error), "{error}");
+        }
+    }
 
     /// A model that never stops, and says a lot.
     async fn endless() -> String {

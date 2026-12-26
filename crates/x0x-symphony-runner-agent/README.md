@@ -213,7 +213,9 @@ What the friend gets:
   harmless, so the server's own switches stay out of reach. Links and tools that
   the server would run are refused. An answer can be asked to have at most 16384
   tokens. Of the answer, its choices and its token counts go on, but not the
-  model's file name or the server's version and settings.
+  model's file name or the server's version and settings. If a request does not fit
+  the model's context window, the friend's agent hears so. Some agents then shorten
+  their history and go on, as pi does.
 - **Taking turns.** Lent models work on one request at a time, for all friends
   together. Others wait up to two minutes. One answer takes half an hour at most, and a
   friend who stops reading it for a minute loses it.
