@@ -693,7 +693,7 @@ fn hide(text: String, secret: Option<&Secret>) -> String {
 }
 
 /// What an error says, without the sign-in.
-async fn error_text(answer: reqwest::Response, secret: Option<&Secret>) -> String {
+pub(crate) async fn error_text(answer: reqwest::Response, secret: Option<&Secret>) -> String {
     let readable = answer
         .headers()
         .get(header::CONTENT_ENCODING)

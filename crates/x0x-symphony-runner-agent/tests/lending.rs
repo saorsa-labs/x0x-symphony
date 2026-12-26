@@ -172,7 +172,7 @@ async fn a_friend_gets_one_model_and_nothing_else() {
     assert_eq!(long.status(), 400);
     let why = long.text().await.expect("text");
     assert!(
-        why.contains("too long") && !why.contains("/models"),
+        why.contains("exceeds the context window") && !why.contains("/models"),
         "{why}"
     );
     let asked = setup.model.asked.lock().expect("lock").clone();
