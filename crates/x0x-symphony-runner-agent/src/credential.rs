@@ -24,6 +24,14 @@ pub enum SignIn {
     /// The model needs none.
     #[default]
     None,
+    /// A file with an API key and nothing else.
+    File {
+        /// The file.
+        path: PathBuf,
+        /// What the owner should do when there is no key, or a refused one.
+        #[serde(default)]
+        renew: Option<String>,
+    },
     /// A field in a JSON file kept by the vendor's own program. If the field is
     /// not at the top, the file must hold exactly one entry that has it.
     JsonFile {
@@ -61,7 +69,7 @@ impl fmt::Debug for Secret {
 
 impl SignIn {
     pub(crate) fn expand(&mut self) {
-        if let Self::JsonFile { path, .. } = self {
+        if let Self::File { path, .. } | Self::JsonFile { path, .. } = self {
             *path = expand(path);
         }
     }
@@ -70,16 +78,33 @@ impl SignIn {
     pub(crate) fn file(&self) -> Option<&Path> {
         match self {
             Self::None => None,
-            Self::JsonFile { path, .. } => Some(path),
+            Self::File { path, .. } | Self::JsonFile { path, .. } => Some(path),
+        }
+    }
+
+    /// Whether an API key is there, for a file that only the owner writes. A
+    /// vendor's own file may still change before the first request.
+    ///
+    /// # Errors
+    ///
+    /// Says what to do when there is none.
+    pub(crate) fn check_key(&self) -> Result<()> {
+        match self {
+            Self::File { .. } => self.read_file().map(drop),
+            Self::None | Self::JsonFile { .. } => Ok(()),
         }
     }
 
     /// What to tell the owner when the sign-in no longer works.
     pub(crate) fn renew_hint(&self) -> String {
         match self {
-            Self::JsonFile {
+            Self::File {
+                renew: Some(renew), ..
+            }
+            | Self::JsonFile {
                 renew: Some(renew), ..
             } => renew.clone(),
+            Self::File { path, .. } => format!("put a working API key in {}", path.display()),
             Self::JsonFile { path, .. } => format!("renew the sign-in in {}", path.display()),
             Self::None => "the model server wants a sign-in, but none is configured".to_owned(),
         }
@@ -89,7 +114,7 @@ impl SignIn {
     pub(crate) async fn read(&self) -> Result<Option<Secret>> {
         match self {
             Self::None => Ok(None),
-            Self::JsonFile { .. } => {
+            Self::File { .. } | Self::JsonFile { .. } => {
                 let source = self.clone();
                 tokio::task::spawn_blocking(move || source.read_file())
                     .await
@@ -100,6 +125,9 @@ impl SignIn {
     }
 
     fn read_file(&self) -> Result<Secret> {
+        if let Self::File { path, .. } = self {
+            return self.read_key(path);
+        }
         let Self::JsonFile {
             path,
             field,
@@ -136,6 +164,32 @@ impl SignIn {
             .filter(|token| !token.is_empty())
             .map(|token| Secret::new(token.to_owned()))
             .ok_or_else(|| Error::SignIn(self.renew_hint()))
+    }
+}
+
+impl SignIn {
+    fn read_key(&self, path: &Path) -> Result<Secret> {
+        let text = match read_private_file(path) {
+            Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                String::new()
+            }
+            text => text?,
+        };
+        // Editors and `echo` end a file with a new line.
+        let key = text.trim();
+        if key.is_empty() {
+            return Err(Error::config(
+                path.display().to_string(),
+                format!("there is no key yet. {}", self.renew_hint()),
+            ));
+        }
+        if !key.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(Error::config(
+                path.display().to_string(),
+                "must hold one API key and nothing else",
+            ));
+        }
+        Ok(Secret::new(key.to_owned()))
     }
 }
 
@@ -252,6 +306,33 @@ mod tests {
             renew: None,
         };
         assert_eq!(read(&linked).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_key_file_holds_one_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("key");
+        let sign_in = SignIn::File {
+            path: path.clone(),
+            renew: Some("make one".to_owned()),
+        };
+        let missing = sign_in.check_key().expect_err("missing").to_string();
+        assert!(missing.contains("no key yet") && missing.contains("make one"));
+        let put = |text: &str, mode| {
+            std::fs::write(&path, text).expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        };
+        for text in [TOKEN.to_owned(), format!("{TOKEN}\r\n")] {
+            put(&text, 0o600);
+            assert_eq!(read(&sign_in).await.as_deref(), Some(TOKEN));
+        }
+        for text in ["", "\n", "two words", "two\nlines", "a\u{7}b", "caf\u{e9}"] {
+            put(text, 0o600);
+            let error = sign_in.check_key().expect_err("not a key").to_string();
+            assert!(text.trim().is_empty() || !error.contains(text), "{error}");
+        }
+        put(TOKEN, 0o644);
+        assert!(sign_in.check_key().is_err(), "others can read it");
     }
 
     #[tokio::test]

@@ -67,7 +67,8 @@ while read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"initialize"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1}}' ;;
-    *'"session/new"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s1"}}' ;;
+    *'"session/new"'*) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"sessionId":"s1","configOptions":[{"id":"mode","category":"mode","options":[{"value":"plan"}]},{"id":"which","category":"model","options":[{"value":"m"},{"group":"more","options":[{"value":"n"}]}]}]}}' ;;
+    *'"session/set_config_option"'*) printf '%s' "$line" > chosen; say '{"jsonrpc":"2.0","id":'"$id"',"result":{}}' ;;
     *'"session/prompt"'*) TURN ;;
   esac
 done
@@ -350,6 +351,29 @@ done
     }
 
     #[tokio::test]
+    async fn later_turns_go_on_from_one_that_went_well() {
+        let script = "echo \"[$*]\"; read -r word; [ \"$word\" != bad ]";
+        let mut rig = Rig::start("lines", script, ", later_args: ['--continue', '{home}']").await;
+        for (word, status, first) in [
+            ("bad", TurnStatus::Failed, true),
+            ("good", TurnStatus::Succeeded, true),
+            ("bad", TurnStatus::Failed, false),
+            ("good", TurnStatus::Succeeded, false),
+        ] {
+            let outcome = rig.turn(&format!("{word}\n")).await;
+            let summary = outcome.summary.expect("summary");
+            assert_eq!(outcome.status, status, "{summary}");
+            assert_eq!(summary.contains("[]"), first, "{summary}");
+            assert_eq!(
+                summary.matches("--continue /").count(),
+                usize::from(!first),
+                "{summary}"
+            );
+        }
+        assert!(rig.stop().await.is_confirmed());
+    }
+
+    #[tokio::test]
     async fn a_command_can_read_its_prompt_to_the_end() {
         let mut rig = Rig::start("lines", "cat", ", turn_timeout_ms: 10000").await;
         let prompt = "a long prompt\n".repeat(20_000);
@@ -406,10 +430,43 @@ done
         assert!(summary.contains("Internal error"), "{summary}");
         rig.seen(RunnerEventKind::Error, &summary).await;
 
-        let mut rig = Rig::acp(&format!("{ask}; text fine; finish end_turn"), &extra).await;
+        // Not every agent says that it has failed.
+        let mut rig = Rig::acp(&format!("{ask}; text oops; finish end_turn"), &extra).await;
         let outcome = rig.turn("go").await;
-        assert_eq!(outcome.status, TurnStatus::Succeeded);
-        assert_eq!(outcome.summary.as_deref(), Some("fine"));
+        assert_eq!(outcome.status, TurnStatus::Failed);
+        let summary = outcome.summary.expect("summary");
+        assert!(summary.contains("the model \"gone\""), "{summary}");
+        assert!(
+            summary.contains("last request to its model failed (404 Not Found). oops"),
+            "{summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_be_asked_for_the_owners_model() {
+        let with = |id: &str| {
+            format!(", choose_model: true, model: {{url: 'http://127.0.0.1:9/v1', id: {id}}}, allow: ['POST /x']")
+        };
+        for id in ["m", "n"] {
+            let mut rig = Rig::acp("finish end_turn", &with(id)).await;
+            assert_eq!(rig.turn("go").await.status, TurnStatus::Succeeded);
+            let chosen = rig.file("chosen");
+            assert!(chosen.contains(r#""configId":"which""#), "{chosen}");
+            assert!(chosen.contains(&format!(r#""value":"{id}""#)), "{chosen}");
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("agent.sh"), ACP).expect("script");
+        let yaml = format!("agents: {{test: {{programs: [/bin/sh], args: ['{{workspace}}/agent.sh'], protocol: acp{}}}}}", with("other"));
+        let data = tempfile::tempdir().expect("data folder");
+        let error = runner(&yaml, data.path())
+            .start_session(context(dir.path()))
+            .await;
+        let error = error.expect_err("unknown model").to_string();
+        assert!(
+            error.contains(r#"does not know the model "other". It offers: m, n"#),
+            "{error}"
+        );
     }
 
     /// YAML for an agent with a model at `port` and the job limits `job`.
@@ -464,6 +521,10 @@ done
         let mut rig = Rig::acp(&turn, &with_model(port, "{model_calls: 1}")).await;
         assert_eq!(rig.turn("go").await.status, TurnStatus::LimitReached);
         assert!(rig.stop().await.is_confirmed());
+        // Nor does one that is refused more and calls it done.
+        let turn = format!("{ASK}; {ASK}; text oops; finish end_turn");
+        let mut rig = Rig::acp(&turn, &with_model(port, "{model_calls: 1}")).await;
+        assert_eq!(rig.turn("go").await.status, TurnStatus::LimitReached);
         // Finishing with the last call is fine.
         let turn = format!("{ASK}; text done; finish end_turn");
         let mut rig = Rig::acp(&turn, &with_model(port, "{model_calls: 1}")).await;

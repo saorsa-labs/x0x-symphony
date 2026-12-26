@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod acp;
+pub mod api;
 mod check;
 pub mod config;
 mod credential;
@@ -11,6 +12,7 @@ mod door;
 mod egress;
 pub mod error;
 mod gateway;
+mod hosted;
 pub mod output;
 pub mod permission;
 mod runner;

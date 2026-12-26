@@ -3,7 +3,8 @@
 # folder. A workflow file cannot.
 #
 # Text in braces is filled in when a job starts: {gateway_url} {gateway_token}
-# {model_url} {model_id} {home} {workspace}.
+# {model_url} {model_id} {home} {workspace}. In `allow`, {model} stands for one
+# of the agent's models.
 
 agents:
   grok:
@@ -34,6 +35,81 @@ agents:
         renew: "run `grok` once and sign in"
     allow: ["POST /chat/completions"]
     forward_headers: ["x-grok-*"]
+    permissions: [read, search, edit, execute, think]
+
+  # Needs an API key, which is paid by use. Anthropic does not let other products
+  # use the sign-in of a Claude subscription.
+  claude:
+    title: Claude Code
+    programs: [claude]
+    search: ["~/.local/bin"]
+    protocol: lines
+    # `--bare` leaves out the project's CLAUDE.md, hooks and plugins, and
+    # `--disable-slash-commands` its skills. The sandbox holds the agent, so
+    # Claude's own questions are turned off.
+    args: [--bare, --disable-slash-commands, --print, --model, "{model_id}", --output-format, stream-json, --verbose, --include-partial-messages, --dangerously-skip-permissions, --disallowedTools, "WebFetch,WebSearch"]
+    later_args: [--continue]
+    env:
+      ANTHROPIC_BASE_URL: "{gateway_url}"
+      ANTHROPIC_AUTH_TOKEN: "{gateway_token}"
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: "{model_id}"
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      DISABLE_AUTOUPDATER: "1"
+      CLAUDE_CODE_TMPDIR: "{home}/tmp"
+    model:
+      url: https://api.anthropic.com
+      api: anthropic
+      id: claude-sonnet-5-6
+      sign_in:
+        from: file
+        path: "~/.config/x0x-symphony/keys/anthropic"
+        renew: "make an API key at https://platform.claude.com and save it in ~/.config/x0x-symphony/keys/anthropic, in a file that only you can open"
+    allow: ["POST /v1/messages", "POST /v1/messages?beta=true"]
+    forward_headers: [anthropic-version, anthropic-beta]
+    output:
+      format: json
+      text:
+        where: {/type: stream_event, /event/delta/type: text_delta}
+        value: /event/delta/text
+      activity:
+        where: {/type: stream_event, /event/content_block/type: tool_use}
+        value: /event/content_block/name
+      failed:
+        where: {/type: result, /is_error: true}
+        value: /result
+
+  # Needs an API key, which is paid by use. Google does not let other products use
+  # an Antigravity sign-in.
+  agy:
+    title: Antigravity
+    programs: [agy]
+    search: ["~/.local/bin"]
+    protocol: acp
+    args: [acp, --disable-telemetry]
+    # It opens a port for itself and does not start without. See README.md for what
+    # that means before you change this to `allow`.
+    listen: ask
+    choose_model: true
+    home_files:
+      .gemini/antigravity-cli/settings.json: |
+        {"modelProvider": "gemini"}
+    env:
+      GOOGLE_GEMINI_BASE_URL: "{gateway_url}"
+      GEMINI_API_KEY: "{gateway_token}"
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1"
+    model:
+      url: https://generativelanguage.googleapis.com
+      api: gemini
+      id: gemini-4-neon
+      # It asks this one for short titles.
+      also: [gemini-3.1-flash-lite]
+      sign_in:
+        from: file
+        path: "~/.config/x0x-symphony/keys/gemini"
+        renew: "make an API key at https://aistudio.google.com and save it in ~/.config/x0x-symphony/keys/gemini, in a file that only you can open"
+    allow:
+      - "POST /v1beta/models/{model}:streamGenerateContent?alt=sse"
+      - "POST /v1beta/models/{model}:generateContent"
     permissions: [read, search, edit, execute, think]
 
   # Any model server that speaks the OpenAI chat API. The owner says which one.

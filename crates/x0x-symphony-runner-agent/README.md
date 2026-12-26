@@ -31,6 +31,43 @@ Workflow hooks run outside the sandbox, in a folder the agent has changed. A
 workflow that has hooks is therefore refused, unless `agents.yaml` says
 `allow_workflow_hooks: true`. Say so only if you trust every workflow you run.
 
+Built in are `grok`, `claude`, `agy` (Antigravity) and `pi` for local models.
+
+## Claude and Antigravity
+
+Both need an API key, and what they do is billed to it. Neither vendor lets
+another product use the sign-in of a subscription
+([Anthropic](https://code.claude.com/docs/en/legal-and-compliance),
+[Google](https://antigravity.google/terms)), so this one never does. Set a limit
+on `tokens` before you start: a job may make 150 requests unless you say less.
+
+Make the key at <https://platform.claude.com> for `claude`, or at
+<https://aistudio.google.com> for `agy`. Then save it in a file that only you can
+open, with an editor so that it does not stay in your shell's history:
+
+```text
+mkdir -p -m 700 ~/.config/x0x-symphony/keys
+(umask 077; touch ~/.config/x0x-symphony/keys/anthropic)   # or: gemini
+```
+
+`x0x-symphony agents` says what is still missing. The agent never sees the key.
+
+`claude` runs with `--bare` and `--disable-slash-commands`: it does not read the
+project's `CLAUDE.md`, hooks, plugins or skills, which can come from somebody
+else. To have them read, set `args` for `claude` in `agents.yaml` without these.
+
+`agy` only starts if it may open a port. macOS cannot refuse the callers, so
+while a job runs others on your network can connect to that port, or to another
+one that the agent opens. An agent that is misled, by a text in the project for
+example, could give them the project. Programs on this machine can connect too.
+If you accept that:
+
+```yaml
+agents:
+  agy:
+    listen: allow
+```
+
 ## `agents.yaml`
 
 The owner's file, `agents.yaml` in the daemon's data folder, is merged over the
@@ -52,10 +89,15 @@ A new agent needs a program and a protocol:
 | `programs`, `search` | Program names or absolute paths, and folders to look in besides `PATH` |
 | `protocol` | `acp`: Agent Client Protocol, one long session. `lines`: one command per turn, prompt on standard input |
 | `output` | For `lines`: plain text, or which JSON lines carry text, tool use and errors |
+| `later_args` | For `lines`: more arguments after a turn that went well, so that the agent goes on where it was |
+| `choose_model` | For `acp`: ask the agent for `model.id` when it starts. If it does not know it, the job does not start |
 | `args`, `env`, `home_files` | May contain `{gateway_url}`, `{gateway_token}`, `{model_url}`, `{model_id}`, `{home}`, `{workspace}` |
-| `model` | `url`, `id` and `sign_in` (`none` or `json_file`). A new `url` never keeps the old address's `sign_in`. `also`: other models of the same server that the agent may ask for |
+| `model` | `url`, `id`, `api` and `sign_in`. A new `url` never keeps the old address's `sign_in`. `also`: other models of the same server that the agent may ask for. `hosted_tools`: see [Provider's tools](#what-holds-the-agent) |
+| `model.api` | `openai` (the default), `anthropic` or `gemini`. Decides where the key goes and how a request is read |
+| `model.sign_in` | `from: none`, `from: file` (a file with an API key and nothing else) or `from: json_file` (a field in a vendor's file). `renew`: what to tell you when it is refused |
+| `listen` | Whether it may open ports: `never` unless set, `ask` (it needs to, and does not start until you decide) or `allow` |
 | `job` | What one job may use, see below |
-| `allow`, `forward_headers` | Requests and extra headers that the gateway passes on |
+| `allow`, `forward_headers` | Requests and extra headers that the gateway passes on. A query has to match exactly. `{model}` in a path stands for one of the agent's models |
 | `hosts` | Other hosts the agent may reach, by name |
 | `read_only` | Extra folders it may read |
 | `permissions` | Kinds of permission request answered with yes. Empty unless set |
@@ -91,6 +133,7 @@ If the issue came from somebody else, approve it again with
 
 - **Tokens** are counted by the gateway from what the model server says. The size
   of an answer is known only at its end, so the last one can go over the limit.
+  Text that a provider reads from its cache counts in full, though it costs less.
   With this limit the agent gets one answer at a time, and the job pauses if an
   answer ends without a number. That also happens when the agent hangs up, or
   the daemon stops, in the middle of an answer.
@@ -119,6 +162,15 @@ If the issue came from somebody else, approve it again with
   renews one.
 - **Models.** A request has to name `model.id` or a model in `model.also`. Others
   are refused and recorded.
+- **Provider's tools.** A model's provider can search the web, open links or run
+  code for the agent, and a hostile agent could send the project anywhere that
+  way. So the gateway refuses requests for tools that do not run on this machine,
+  and for links that the provider would open. `model.hosted_tools: true` allows
+  them. New kinds of tool are refused until they are known here. A plain switch
+  in a request, or a feature turned on by a header such as `anthropic-beta`, is
+  refused only if its name is known, so be careful with providers that have many.
+- **Failed requests.** If the last request for `model.id` was answered with an
+  error, or its answer broke off, the turn has failed, whatever the agent says.
 - **Missing model.** If the model server answers "not found", the gateway asks it
   which models it has. If the turn then fails, the result names the missing model
   and those on offer or, when there is no list, says what to check.
@@ -156,6 +208,11 @@ security boundary, because an agent may not ask.
 
 `tests/real_agents.rs` runs the built-in agents with the real programs and a
 model server you name. Tested with Grok Build 1.0.116 and pi on macOS.
+
+Claude Code 2.1.358 and Antigravity 1.6.4 were tested with a stand-in for their
+model servers and a made-up key: they start in the sandbox, use their tools, go on
+from one turn to the next, and every answer is counted. They have not been tested
+with a real key.
 
 One of them uses the Grok recipe as shipped, with the sign-in of whoever runs
 it, and only when `AGENT_TEST_OWN_SIGN_IN=yes` is set. A model name in a recipe

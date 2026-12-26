@@ -18,13 +18,18 @@ const MAX_LINE: usize = 1024 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const USAGE_OPTION: &[u8] = br#""stream_options":{"include_usage":true},"#;
 
-/// The model a request body asks for, or `None` if that is missing or unclear.
+/// The model a request asks for, or `None` if that is missing or unclear. Some
+/// APIs name it in the path, and then the body must not.
 ///
 /// Servers differ on which of two equal keys wins, and some match keys without
 /// regard to case, so any second spelling of `model` makes the request unclear.
-pub(crate) fn asked_model(body: &[u8]) -> Option<String> {
+/// So does a list of other models to try.
+pub(crate) fn asked_model(body: &[u8], in_path: Option<String>) -> Option<String> {
     let request: Request = serde_json::from_slice(body).ok()?;
-    request.model.filter(|_| request.model_keys == 1)
+    let wanted = usize::from(in_path.is_none());
+    in_path
+        .or(request.model)
+        .filter(|_| request.model_keys == wanted && !request.has_other_models)
 }
 
 /// The body with a request for token counts added, or `None` if it should be
@@ -45,6 +50,7 @@ struct Request {
     /// How many keys are `model` in any mix of upper and lower case.
     model_keys: usize,
     model: Option<String>,
+    has_other_models: bool,
     stream: bool,
     has_stream_options: bool,
 }
@@ -69,6 +75,9 @@ impl<'de> Visitor<'de> for RequestVisitor {
         // Owned keys, so that escapes such as \u006d are decoded.
         while let Some(key) = map.next_key::<String>()? {
             request.model_keys += usize::from(key.eq_ignore_ascii_case("model"));
+            request.has_other_models |= ["models", "fallbacks"]
+                .iter()
+                .any(|other| key.eq_ignore_ascii_case(other));
             request.has_stream_options |= key.eq_ignore_ascii_case("stream_options");
             match key.as_str() {
                 "model" => request.model = map.next_value::<Lenient<String>>()?.0,
@@ -143,14 +152,28 @@ impl UsageScan {
             &self.kept
         };
         let mut seen = self.seen;
-        // Most lines carry only text; this saves parsing them.
-        if json.windows(5).any(|bytes| bytes == b"usage") {
+        // Most lines carry only text; this saves parsing them. The bytes begin
+        // `usage`, `usageMetadata`, `finishReason` and `blockReason`.
+        if json
+            .windows(5)
+            .any(|bytes| matches!(bytes, b"usage" | b"finis" | b"block"))
+        {
             if let Ok(Lenient(Some(answer))) = serde_json::from_slice::<Lenient<Answer>>(json) {
                 let nested = [answer.response, answer.message].map(|n| n.0.and_then(|n| n.usage.0));
                 // What `message` says at the start is not the end result.
                 seen.stated |= nested[0].is_some() || answer.usage.0.is_some();
                 for usage in nested.into_iter().chain([answer.usage.0]).flatten() {
                     seen.add(&usage);
+                }
+                // Gemini states a running total with every part.
+                seen.finished |= answer.candidates.0
+                    || answer
+                        .prompt_feedback
+                        .0
+                        .is_some_and(|why| why.block_reason.0.is_some());
+                if let Some(usage) = answer.usage_metadata.0 {
+                    seen.running = true;
+                    seen.add_gemini(&usage);
                 }
             }
         }
@@ -163,6 +186,10 @@ impl UsageScan {
 struct Counts {
     /// Whether the answer said what it used in the end, not only at the start.
     stated: bool,
+    /// Whether an answer with a running total has ended.
+    finished: bool,
+    /// Whether the answer gives a running total, which holds once it has ended.
+    running: bool,
     input: Option<u64>,
     output: Option<u64>,
     total: Option<u64>,
@@ -183,10 +210,21 @@ impl Counts {
         self.total = self.total.max(usage.total_tokens.0);
     }
 
+    fn add_gemini(&mut self, usage: &UsageMetadata) {
+        let input = sum(
+            usage.prompt_token_count.0,
+            usage.tool_use_prompt_token_count.0,
+        );
+        let output = sum(usage.candidates_token_count.0, usage.thoughts_token_count.0);
+        self.input = self.input.max(input);
+        self.output = self.output.max(output);
+        self.total = self.total.max(usage.total_token_count.0);
+    }
+
     fn total(self) -> Option<u64> {
         self.total
             .max(sum(self.input, self.output))
-            .filter(|_| self.stated)
+            .filter(|_| self.stated || (self.running && self.finished))
     }
 }
 
@@ -202,6 +240,12 @@ fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 /// `response`, and Anthropic's `message_start` nests it in `message`.
 #[derive(Deserialize)]
 struct Answer {
+    #[serde(default, rename = "usageMetadata")]
+    usage_metadata: Lenient<UsageMetadata>,
+    #[serde(default)]
+    candidates: Candidates,
+    #[serde(default, rename = "promptFeedback")]
+    prompt_feedback: Lenient<PromptFeedback>,
     #[serde(default)]
     usage: Lenient<Usage>,
     #[serde(default)]
@@ -228,6 +272,44 @@ struct Usage {
     completion_tokens: Lenient<u64>,
     output_tokens: Lenient<u64>,
     total_tokens: Lenient<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+// The names are those in the JSON.
+#[allow(clippy::struct_field_names)]
+struct UsageMetadata {
+    prompt_token_count: Lenient<u64>,
+    tool_use_prompt_token_count: Lenient<u64>,
+    candidates_token_count: Lenient<u64>,
+    thoughts_token_count: Lenient<u64>,
+    total_token_count: Lenient<u64>,
+}
+
+#[derive(Deserialize)]
+struct PromptFeedback {
+    #[serde(default, rename = "blockReason")]
+    block_reason: Lenient<String>,
+}
+
+#[derive(Deserialize)]
+struct Candidate {
+    #[serde(default, rename = "finishReason")]
+    finish_reason: Lenient<String>,
+}
+
+/// Whether any of Gemini's `candidates` says why it ended.
+#[derive(Default)]
+struct Candidates(bool);
+
+impl<'de> Deserialize<'de> for Candidates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <&RawValue>::deserialize(deserializer)?.get();
+        let list: Vec<Lenient<Candidate>> = serde_json::from_str(raw).unwrap_or_default();
+        Ok(Self(list.into_iter().any(|one| {
+            one.0.is_some_and(|one| one.finish_reason.0.is_some())
+        })))
+    }
 }
 
 /// A value of the wanted type, or `None` for JSON of any other type, which is
@@ -276,7 +358,7 @@ mod tests {
 
     #[test]
     fn model_is_read_when_it_is_clear() {
-        let model = |text: &str| asked_model(text.as_bytes());
+        let model = |text: &str| asked_model(text.as_bytes(), None);
         assert_eq!(model(r#"{"model":"a"}"#).as_deref(), Some("a"));
         assert_eq!(
             model(" \n{\"x\":[{\"model\":\"b\"}],\"model\":\"a\\u002fb\",\"n\":1e999} \n")
@@ -311,8 +393,58 @@ mod tests {
             "{}",
             "",
         ] {
-            assert_eq!(asked_model(text.as_bytes()), None, "{text}");
+            assert_eq!(asked_model(text.as_bytes(), None), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_model_in_the_path_must_be_the_only_one() {
+        let named = |body: &str| asked_model(body.as_bytes(), Some("m".to_owned()));
+        assert_eq!(named(r#"{"contents":[]}"#).as_deref(), Some("m"));
+        for body in [
+            r#"{"model":"m"}"#,
+            r#"{"Model":1}"#,
+            r#"{"models":[]}"#,
+            "[]",
+            "",
+        ] {
+            assert_eq!(named(body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn gemini_counts_only_when_it_has_ended() {
+        let part = |used: u64, end: &str| {
+            format!(
+                r#"data: {{"candidates":[{{"content":{{}}{end}}}],"usageMetadata":{{"promptTokenCount":10,"candidatesTokenCount":{used},"thoughtsTokenCount":5,"toolUsePromptTokenCount":1}}}}"#
+            )
+        };
+        let last = part(4, r#","finishReason":"STOP""#);
+        assert_eq!(stream(&part(1, "")), None, "cut off");
+        assert_eq!(
+            stream(&format!("{}\r\n\r\n{last}\n\n", part(1, ""))),
+            Some(20)
+        );
+        // The end and the count can come apart.
+        let apart = format!(
+            "{}\n\ndata: {{\"candidates\":[{{\"finishReason\":\"STOP\"}}]}}\n\n",
+            part(1, "")
+        );
+        assert_eq!(stream(&apart), Some(17));
+        assert_eq!(
+            body(
+                r#"{"promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"totalTokenCount":9}}"#
+            ),
+            Some(9)
+        );
+        assert_eq!(
+            body(r#"{"candidates":[{"finishReason":"STOP"}],"usageMetadata":7}"#),
+            None
+        );
+        assert_eq!(
+            body(r#"{"candidates":{"finishReason":"STOP"},"usageMetadata":{"totalTokenCount":9}}"#),
+            None
+        );
     }
 
     #[test]
