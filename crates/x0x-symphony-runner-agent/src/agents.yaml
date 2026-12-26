@@ -1,0 +1,77 @@
+# Agents this runner knows out of the box. This is data, not code: an owner can
+# change any of it, or add another agent, in `agents.yaml` in the runner's data
+# folder. A workflow file cannot.
+#
+# Text in braces is filled in when a job starts: {gateway_url} {gateway_token}
+# {model_url} {model_id} {home} {workspace}.
+
+agents:
+  grok:
+    title: Grok Build
+    programs: [grok]
+    search: ["~/.grok/bin"]
+    protocol: acp
+    args: [agent, --no-leader, -m, gateway, stdio]
+    home_files:
+      .grok/config.toml: |
+        [cli]
+        auto_update = false
+        [models]
+        default = "gateway"
+        [model.gateway]
+        model = "{model_id}"
+        base_url = "{gateway_url}"
+        api_key = "{gateway_token}"
+        context_window = 200000
+    model:
+      url: https://cli-chat-proxy.grok.com/v1
+      id: grok-4.6
+      sign_in:
+        from: json_file
+        path: "~/.grok/auth.json"
+        field: key
+        expires: expires_at
+        renew: "run `grok` once and sign in"
+    allow: ["POST /chat/completions"]
+    forward_headers: ["x-grok-*"]
+    permissions: [read, search, edit, execute, think]
+
+  # Any model server that speaks the OpenAI chat API. The owner says which one.
+  pi:
+    title: Local model
+    programs: [pi]
+    protocol: lines
+    args: [--provider, gateway, --model, "{model_id}", --mode, json, --no-session, --offline, --no-extensions, --no-approve, --print]
+    home_files:
+      .pi/agent/models.json: |
+        {"providers": {"gateway": {"baseUrl": "{gateway_url}", "api": "openai-completions", "apiKey": "{gateway_token}",
+          "compat": {"supportsDeveloperRole": false, "supportsReasoningEffort": false}, "models": [{"id": "{model_id}"}]}}}
+    allow: ["POST /chat/completions"]
+    output:
+      format: json
+      text:
+        where: {/type: message_update, /assistantMessageEvent/type: text_delta}
+        value: /assistantMessageEvent/delta
+      activity:
+        where: {/type: tool_execution_start}
+        value: /toolName
+      failed:
+        where: {/type: message_end, /message/stopReason: error}
+        value: /message/errorMessage
+
+# Folders that hold ordinary command-line tools, readable by every agent when
+# they exist.
+tool_folders:
+  - /opt/homebrew/bin
+  - /opt/homebrew/Cellar
+  - /opt/homebrew/lib
+  - /opt/homebrew/opt
+  - /opt/homebrew/share
+  - /usr/local/bin
+  - /usr/local/lib
+
+# Where local model servers usually answer. Only this machine is ever asked.
+model_servers:
+  - http://127.0.0.1:11434/v1
+  - http://127.0.0.1:1234/v1
+  - http://127.0.0.1:8080/v1

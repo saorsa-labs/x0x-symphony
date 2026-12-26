@@ -128,7 +128,7 @@ impl Options {
         SymphonyClient::new(&server, token)
     }
 
-    fn resolved_data_dir(&self) -> Result<PathBuf> {
+    pub(crate) fn resolved_data_dir(&self) -> Result<PathBuf> {
         match &self.data_dir {
             Some(path) => Ok(path.clone()),
             None => config::expand_tilde_path(DEFAULT_DATA_DIR, "data-dir").map_err(Into::into),

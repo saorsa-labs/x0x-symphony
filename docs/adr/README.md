@@ -12,3 +12,4 @@ NNNN**, **Deprecated**.
 | 0004 | x0x TaskList CRDT as the symphony backbone     | Accepted |
 | 0005 | Consent-gated network dispatch (per-task approval) | Accepted |
 | 0006 | Native sandbox extraction (`saorsa-sandbox`) with Linux Landlock launcher | Accepted |
+| 0007 | Agents run in a strict sandbox, set up by the machine's owner | Proposed |

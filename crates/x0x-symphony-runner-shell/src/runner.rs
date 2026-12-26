@@ -3,18 +3,15 @@
 use std::{
     collections::BTreeMap,
     io,
-    pin::Pin,
     process::{ExitStatus, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    task::{Context, Poll},
     time::Instant,
 };
 
 use async_trait::async_trait;
-use futures_core::Stream;
 use futures_util::stream;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use tokio::{
@@ -32,8 +29,9 @@ use x0x_symphony_core::{
 use crate::{
     env,
     error::{Error, Result},
-    CommandPlan, EventOverflowPolicy, HostSandbox, IssueSource, NoopSession, RunnerSpec, Sandbox,
-    SandboxSession, WrappedCommand,
+    events::{BoundedEventQueue, SharedReceiverStream},
+    CommandPlan, HostSandbox, IssueSource, NoopSession, RunnerSpec, Sandbox, SandboxSession,
+    WrappedCommand,
 };
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
@@ -357,9 +355,7 @@ impl Runner for ShellRunner {
             return Box::pin(stream::empty::<RunnerEvent>());
         }
         session.stream_taken = true;
-        Box::pin(SharedReceiverStream {
-            receiver: Arc::clone(&session.receiver),
-        })
+        Box::pin(SharedReceiverStream::new(Arc::clone(&session.receiver)))
     }
 
     async fn stop_session(&self, sess: SessionHandle) -> x0x_symphony_core::Result<UsageReport> {
@@ -382,105 +378,6 @@ struct SessionState {
     receiver: Arc<Mutex<mpsc::Receiver<RunnerEvent>>>,
     stream_taken: bool,
     last_usage: UsageReport,
-}
-
-#[derive(Clone)]
-struct BoundedEventQueue {
-    sender: mpsc::Sender<RunnerEvent>,
-    receiver: Arc<Mutex<mpsc::Receiver<RunnerEvent>>>,
-    high_water_mark: usize,
-    overflow_policy: EventOverflowPolicy,
-}
-
-impl BoundedEventQueue {
-    fn new(
-        capacity: usize,
-        high_water_mark: usize,
-        overflow_policy: EventOverflowPolicy,
-    ) -> (Self, Arc<Mutex<mpsc::Receiver<RunnerEvent>>>) {
-        let (sender, receiver) = mpsc::channel(capacity);
-        let receiver = Arc::new(Mutex::new(receiver));
-        (
-            Self {
-                sender,
-                receiver: Arc::clone(&receiver),
-                high_water_mark,
-                overflow_policy,
-            },
-            receiver,
-        )
-    }
-
-    fn send(&self, event: RunnerEvent) {
-        self.warn_if_high_water();
-        match self.sender.try_send(event) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(event)) => match self.overflow_policy {
-                // Exhaustive match: adding a future variant (e.g. `Block`)
-                // forces the compiler to decide how to handle backpressure
-                // here, so a new policy can never be silently ignored.
-                EventOverflowPolicy::DropOldest => self.drop_oldest_and_send(event),
-            },
-            Err(mpsc::error::TrySendError::Closed(_event)) => {
-                tracing::warn!("dropping runner event because receiver is closed");
-            }
-        }
-    }
-
-    fn warn_if_high_water(&self) {
-        let occupied = self.sender.max_capacity() - self.sender.capacity();
-        if occupied >= self.high_water_mark {
-            tracing::warn!(
-                occupied,
-                capacity = self.sender.max_capacity(),
-                "runner event channel reached high-water mark"
-            );
-        }
-    }
-
-    fn drop_oldest_and_send(&self, event: RunnerEvent) {
-        let Ok(mut receiver) = self.receiver.lock() else {
-            tracing::warn!("runner event channel receiver mutex is poisoned; dropping event");
-            return;
-        };
-        match receiver.try_recv() {
-            Ok(_dropped) => {
-                tracing::warn!("runner event channel full; dropped oldest event");
-            }
-            Err(mpsc::error::TryRecvError::Empty) => {
-                tracing::warn!("runner event channel reported full but no event was available");
-            }
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                tracing::warn!("runner event channel disconnected while dropping oldest event");
-            }
-        }
-        match self.sender.try_send(event) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_event)) => {
-                tracing::warn!("runner event channel stayed full after dropping oldest event");
-            }
-            Err(mpsc::error::TrySendError::Closed(_event)) => {
-                tracing::warn!("dropping runner event because receiver is closed");
-            }
-        }
-    }
-}
-
-struct SharedReceiverStream {
-    receiver: Arc<Mutex<mpsc::Receiver<RunnerEvent>>>,
-}
-
-impl Stream for SharedReceiverStream {
-    type Item = RunnerEvent;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Ok(mut receiver) = self.receiver.lock() {
-            Pin::new(&mut *receiver).poll_recv(cx)
-        } else {
-            tracing::warn!("runner event stream receiver mutex is poisoned");
-            Poll::Ready(None)
-        }
-    }
 }
 
 fn take_pipe<T>(
@@ -627,7 +524,7 @@ fn platform_exit_summary(_status: ExitStatus) -> String {
 
 fn elapsed_ms(started: Instant) -> u64 {
     let millis = started.elapsed().as_millis();
-    u64::try_from(millis).map_or(u64::MAX, |value| value)
+    u64::try_from(millis).unwrap_or(u64::MAX)
 }
 
 fn now_rfc3339() -> String {

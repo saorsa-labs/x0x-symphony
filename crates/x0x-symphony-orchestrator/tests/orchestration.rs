@@ -24,13 +24,13 @@ use chrono::{DateTime, Utc};
 use futures_util::stream;
 use tempfile::TempDir;
 use x0x_symphony_core::{
-    content_hash, AgentId, ApprovalConsumed, ApprovalEvent, ApprovalState, ApprovalVerdict, Claim,
-    EventStream, Handoff, Hook, HookEnv, HookOutcome, HookStatus, Issue, IssueId, IssueState,
-    LifecycleHooks, PollContext, Prompt, ReleaseReason, ReleaseReasonCode, Result as CoreResult,
-    Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind, SessionContext, SessionHandle,
-    SessionId, Shard, SignatureEnvelope, SignatureProvenance, Tracker, TurnOutcome, TurnStatus,
-    UsageReport, ValidationStatus, Workspace, WorkspaceHandle, APPROVAL_CONSUMED_CONTEXT,
-    APPROVAL_CONTEXT, SIGN_ALGORITHM,
+    content_hash, AgentId, ApprovalConsumed, ApprovalEvent, ApprovalState, ApprovalVerdict,
+    CheckOutcome, Claim, EventStream, Handoff, Hook, HookEnv, HookOutcome, HookStatus, Issue,
+    IssueId, IssueState, LifecycleHooks, PollContext, Prompt, ReleaseReason, ReleaseReasonCode,
+    Result as CoreResult, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind, SessionContext,
+    SessionHandle, SessionId, Shard, SignatureEnvelope, SignatureProvenance, Tracker, TurnOutcome,
+    TurnStatus, UsageReport, ValidationStatus, Workspace, WorkspaceHandle,
+    APPROVAL_CONSUMED_CONTEXT, APPROVAL_CONTEXT, SIGN_ALGORITHM,
 };
 use x0x_symphony_orchestrator::{
     dispatch::Resolution, is_fresh_self, retry::RetryPolicy, Clock, Config, DispatchEvent,
@@ -493,6 +493,79 @@ impl Runner for GitChangingRunner {
 
     async fn stop_session(&self, _sess: SessionHandle) -> CoreResult<UsageReport> {
         Ok(UsageReport::new())
+    }
+}
+
+/// Runs checks itself, as a runner with a sandbox does.
+#[derive(Default)]
+struct CheckingRunner {
+    checks: Mutex<Vec<Vec<String>>>,
+    stop_fails: bool,
+    check_fails: bool,
+}
+
+#[async_trait]
+impl Runner for CheckingRunner {
+    fn name(&self) -> &'static str {
+        "checking"
+    }
+
+    fn capabilities(&self) -> &RunnerCapabilities {
+        static CAPS: std::sync::OnceLock<RunnerCapabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| RunnerCapabilities::new("checking"))
+    }
+
+    async fn start_session(&self, ctx: SessionContext) -> CoreResult<SessionHandle> {
+        init_tracked_git_repo(&ctx.workspace_path)?;
+        std::fs::write(ctx.workspace_path.join("tracked.txt"), b"changed\n")
+            .map_err(|source| x0x_symphony_core::SymphonyError::Runner(source.to_string()))?;
+        Ok(SessionHandle::new(
+            SessionId::new("checking-session"),
+            ctx.workspace_path,
+            "now",
+        ))
+    }
+
+    async fn run_turn(
+        &self,
+        _sess: &mut SessionHandle,
+        _prompt: Prompt,
+    ) -> CoreResult<TurnOutcome> {
+        Ok(TurnOutcome::new(TurnStatus::Succeeded, UsageReport::new()))
+    }
+
+    fn stream_events(&self, _sess: &SessionHandle) -> EventStream {
+        Box::pin(stream::empty::<RunnerEvent>())
+    }
+
+    async fn stop_session(&self, _sess: SessionHandle) -> CoreResult<UsageReport> {
+        if self.stop_fails {
+            return Err(x0x_symphony_core::SymphonyError::Runner(
+                "still running".to_owned(),
+            ));
+        }
+        Ok(UsageReport::new())
+    }
+
+    async fn run_check(
+        &self,
+        _workspace: &Path,
+        command: &[String],
+        _limit: std::time::Duration,
+    ) -> CoreResult<Option<CheckOutcome>> {
+        self.checks
+            .lock()
+            .map_err(|error| x0x_symphony_core::SymphonyError::Runner(error.to_string()))?
+            .push(command.to_vec());
+        if self.check_fails {
+            return Err(x0x_symphony_core::SymphonyError::Runner(
+                "a check may still be running".to_owned(),
+            ));
+        }
+        Ok(Some(CheckOutcome {
+            exit_code: Some(if command[0] == "git" { 0 } else { 5 }),
+            stdout: "from-the-runner.txt\n".to_owned(),
+        }))
     }
 }
 
@@ -3343,6 +3416,77 @@ async fn handoff_validation_records_configured_command_statuses() -> Result<(), 
     assert_eq!(handoff.validation[1].command, "exit 7");
     assert_eq!(handoff.validation[1].status, ValidationStatus::Failed);
     assert_eq!(handoff.validation[1].exit_code, Some(7));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_runner_with_a_sandbox_runs_every_check_itself() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let mut issue = make_issue("XSY-9520", "todo")?;
+    let escaped = tmp.path().join("escaped");
+    let command = format!("touch '{}'", escaped.display());
+    issue
+        .extra
+        .insert("validation".to_owned(), serde_json::json!([command]));
+    let tracker = Arc::new(StubTracker::with(vec![issue]));
+    let runner = Arc::new(CheckingRunner::default());
+    let workspace = Arc::new(StubWorkspace {
+        root: tmp.path().join("workspaces"),
+        ..StubWorkspace::default()
+    });
+    let config = Config::builder(agent()?)
+        .active_states(vec![state("todo")?])
+        .terminal_states(vec![state("done")?, state("cancelled")?])
+        .global_concurrency(1)
+        .retry(fast_retry(1))
+        .proofs_dir(default_test_proofs_dir())
+        .build();
+    let orc = orc(
+        Arc::clone(&tracker),
+        Arc::clone(&runner),
+        workspace,
+        sysclock(),
+        config,
+    );
+    orc.run_once().await?.ok_or("an issue should run")?;
+    let handoff = lock(&tracker.handoffs)?
+        .first()
+        .cloned()
+        .ok_or("handoff recorded")?;
+    assert_eq!(handoff.files_changed, ["from-the-runner.txt"]);
+    assert_eq!(handoff.validation[0].status, ValidationStatus::Failed);
+    assert_eq!(handoff.validation[0].exit_code, Some(5));
+    assert!(!escaped.exists(), "the check ran outside the runner");
+    assert_eq!(lock(&runner.checks)?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_that_could_not_be_stopped_has_not_succeeded() -> Result<(), Box<dyn Error>> {
+    for (stop_fails, check_fails) in [(true, false), (false, true)] {
+        let tmp = TempDir::new()?;
+        let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9521", "todo")?]));
+        let runner = Arc::new(CheckingRunner {
+            stop_fails,
+            check_fails,
+            ..CheckingRunner::default()
+        });
+        let workspace = Arc::new(StubWorkspace {
+            root: tmp.path().join("workspaces"),
+            ..StubWorkspace::default()
+        });
+        let config = Config::builder(agent()?)
+            .active_states(vec![state("todo")?])
+            .terminal_states(vec![state("done")?, state("cancelled")?])
+            .global_concurrency(1)
+            .retry(fast_retry(1))
+            .proofs_dir(default_test_proofs_dir())
+            .build();
+        let orc = orc(Arc::clone(&tracker), runner, workspace, sysclock(), config);
+        let resolution = orc.run_once().await?.ok_or("an issue should run")?;
+        assert_ne!(resolution, Resolution::Completed);
+        assert!(lock(&tracker.handoffs)?.is_empty());
+    }
     Ok(())
 }
 

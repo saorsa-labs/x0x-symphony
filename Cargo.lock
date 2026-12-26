@@ -1644,6 +1644,7 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "landlock",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
@@ -2505,6 +2506,7 @@ dependencies = [
  "tracing-subscriber",
  "x0x-symphony-core",
  "x0x-symphony-orchestrator",
+ "x0x-symphony-runner-agent",
  "x0x-symphony-runner-shell",
  "x0x-symphony-signing",
  "x0x-symphony-tracker-x0x-crdt",
@@ -2547,6 +2549,33 @@ dependencies = [
  "x0x-symphony-core",
  "x0x-symphony-signing",
  "x0x-symphony-workspace",
+]
+
+[[package]]
+name = "x0x-symphony-runner-agent"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "bytes",
+ "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "nix",
+ "rand 0.9.4",
+ "reqwest",
+ "saorsa-sandbox",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "x0x-symphony-core",
+ "x0x-symphony-runner-shell",
 ]
 
 [[package]]

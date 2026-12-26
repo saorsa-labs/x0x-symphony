@@ -13,13 +13,12 @@ use clap::Parser;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::broadcast};
 use tracing::{error, info, warn};
-use x0x_symphony_bin::{api, auth, config, workers};
+use x0x_symphony_bin::{api, auth, config, runner::ConfiguredRunner, workers};
 use x0x_symphony_core::{AgentId, IssueId};
 use x0x_symphony_orchestrator::{
     reap_old_proofs, Clock, DispatchEvent, Orchestrator, SystemClock, TrustClient, X0xdTrustClient,
     DISPATCH_EVENT_CHANNEL_CAPACITY,
 };
-use x0x_symphony_runner_shell::{RunnerSpec, ShellRunner};
 use x0x_symphony_signing::{SigningClient, SigningPolicy, TrustedKeyResolver, X0xdClient};
 use x0x_symphony_tracker_x0x_crdt::{WorkerViewProvider, X0xCrdtTracker};
 use x0x_symphony_workspace::{Config as WorkspaceConfig, Manager};
@@ -38,8 +37,7 @@ struct Args {
     agent_id: String,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     init_tracing();
     #[cfg(target_os = "linux")]
     {
@@ -48,8 +46,11 @@ async fn main() -> anyhow::Result<()> {
             return saorsa_sandbox::linux::launcher_main(argv).map_err(anyhow::Error::from);
         }
     }
+    // Before the runtime starts its threads.
+    #[cfg(unix)]
+    x0x_symphony_bin::secrets::hide().context("could not hide the daemon's secrets")?;
     let args = Args::parse();
-    run(args).await
+    tokio::runtime::Runtime::new()?.block_on(run(args))
 }
 
 async fn run(args: Args) -> anyhow::Result<()> {
@@ -66,9 +67,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     let api_token = auth::load_or_generate_api_token(&data_dir).await?;
     let (agent_id, signing_client) = build_signing_identity(&workflow).await?;
-    let runner_spec = RunnerSpec::from_workflow_config(&workflow.definition.config)
-        .context("runner configuration did not resolve")?;
-    let local_worker_card = local_worker_card_template(&workflow, &runner_spec, agent_id.clone());
+    let runner = Arc::new(
+        ConfiguredRunner::from_workflow(&workflow.definition.config, &data_dir)
+            .context("runner configuration did not resolve")?,
+    );
+    let local_worker_card = local_worker_card_template(&workflow, &runner, agent_id.clone());
     let worker_discovery = build_worker_discovery(
         &workflow,
         agent_id.clone(),
@@ -82,8 +85,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
         signing_client.clone(),
         worker_view_provider,
     )?;
-    let runner =
-        Arc::new(ShellRunner::new(runner_spec.clone()).context("failed to build shell runner")?);
     let workspace = Arc::new(
         Manager::new(WorkspaceConfig::new(workflow.workspace.root.clone()))
             .context("failed to initialize workspace manager")?,
@@ -181,7 +182,7 @@ async fn bind_http(bind_addr: std::net::SocketAddr, data_dir: &Path) -> anyhow::
 
 struct AppComponents {
     tracker: Arc<X0xCrdtTracker>,
-    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ShellRunner, Manager>>,
+    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>>,
     agent_id: AgentId,
     api_token: String,
     proofs_dir: PathBuf,
@@ -191,7 +192,7 @@ struct AppComponents {
 }
 
 fn build_app(components: AppComponents) -> axum::Router {
-    let concrete_orchestrator: Arc<Orchestrator<X0xCrdtTracker, ShellRunner, Manager>> =
+    let concrete_orchestrator: Arc<Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>> =
         components.orchestrator.clone();
     let orchestrator_handle: Arc<dyn api::OrchestratorHandle> = concrete_orchestrator;
     let api_tracker: Arc<dyn x0x_symphony_core::Tracker> = components.tracker;
@@ -283,7 +284,7 @@ fn build_tracker(
 }
 async fn run_startup_maintenance(
     tracker: &Arc<X0xCrdtTracker>,
-    orchestrator: &Orchestrator<X0xCrdtTracker, ShellRunner, Manager>,
+    orchestrator: &Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>,
 ) -> anyhow::Result<()> {
     tracker
         .ensure_surfaces()
@@ -328,7 +329,7 @@ fn build_worker_discovery(
 
 fn spawn_worker_load_updater(
     worker_discovery: Arc<workers::WorkerDiscovery>,
-    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ShellRunner, Manager>>,
+    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>>,
 ) {
     let _load_updater = tokio::spawn(async move {
         loop {
@@ -340,7 +341,7 @@ fn spawn_worker_load_updater(
 
 fn spawn_proof_reaper(
     tracker: Arc<X0xCrdtTracker>,
-    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ShellRunner, Manager>>,
+    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>>,
     proofs_dir: PathBuf,
 ) {
     let retention = orchestrator.retention_policy();
@@ -354,7 +355,7 @@ fn spawn_proof_reaper(
 
 async fn run_proof_reaper_scan(
     tracker: &X0xCrdtTracker,
-    orchestrator: &Orchestrator<X0xCrdtTracker, ShellRunner, Manager>,
+    orchestrator: &Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>,
     proofs_dir: &Path,
 ) {
     let retention = orchestrator.retention_policy();
@@ -384,7 +385,7 @@ async fn run_proof_reaper_scan(
 
 async fn proof_reaper_active_issue_ids(
     tracker: &X0xCrdtTracker,
-    orchestrator: &Orchestrator<X0xCrdtTracker, ShellRunner, Manager>,
+    orchestrator: &Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>,
 ) -> anyhow::Result<BTreeSet<IssueId>> {
     let issues = tracker
         .list_issues()
@@ -404,12 +405,12 @@ async fn proof_reaper_active_issue_ids(
 
 fn local_worker_card_template(
     workflow: &config::WorkflowConfig,
-    runner_spec: &RunnerSpec,
+    runner: &ConfiguredRunner,
     agent_id: AgentId,
 ) -> x0x_symphony_core::WorkerCard {
-    let capabilities = configured_or_default_capabilities(workflow, runner_spec);
-    let sandbox_levels = configured_or_default_sandbox_levels(workflow, runner_spec);
-    let runner_presets = configured_or_default_runner_presets(workflow, runner_spec);
+    let capabilities = configured_or_default_capabilities(workflow, runner);
+    let sandbox_levels = configured_or_default_sandbox_levels(workflow, runner);
+    let runner_presets = configured_or_default_runner_presets(workflow, runner);
     let max_load = u32::try_from(workflow.agent.max_concurrent_agents).unwrap_or(u32::MAX);
     workers::local_worker_card_template(
         agent_id,
@@ -423,48 +424,32 @@ fn local_worker_card_template(
 
 fn configured_or_default_capabilities(
     workflow: &config::WorkflowConfig,
-    runner_spec: &RunnerSpec,
+    runner: &ConfiguredRunner,
 ) -> Vec<String> {
     if !workflow.workers.capabilities.is_empty() {
         return workflow.workers.capabilities.clone();
     }
-    let mut capabilities = vec!["shell".to_owned()];
-    if let Some(preset) = runner_spec.preset {
-        push_unique(&mut capabilities, preset.as_str());
-    }
-    capabilities
+    runner.capability_labels()
 }
 
 fn configured_or_default_sandbox_levels(
     workflow: &config::WorkflowConfig,
-    runner_spec: &RunnerSpec,
+    runner: &ConfiguredRunner,
 ) -> Vec<String> {
     if !workflow.workers.sandbox_levels.is_empty() {
         return workflow.workers.sandbox_levels.clone();
     }
-    runner_spec.sandbox.as_ref().map_or_else(
-        || vec!["unsandboxed".to_owned()],
-        |sandbox| vec![sandbox.profile.as_kebab().to_owned()],
-    )
+    vec![runner.sandbox_level()]
 }
 
 fn configured_or_default_runner_presets(
     workflow: &config::WorkflowConfig,
-    runner_spec: &RunnerSpec,
+    runner: &ConfiguredRunner,
 ) -> Vec<String> {
     if !workflow.workers.runner_presets.is_empty() {
         return workflow.workers.runner_presets.clone();
     }
-    runner_spec.preset.map_or_else(
-        || vec!["shell".to_owned()],
-        |preset| vec![preset.as_str().to_owned()],
-    )
-}
-
-fn push_unique(values: &mut Vec<String>, value: &str) {
-    if !values.iter().any(|existing| existing == value) {
-        values.push(value.to_owned());
-    }
+    vec![runner.preset()]
 }
 
 fn x0xd_api_token() -> Option<String> {

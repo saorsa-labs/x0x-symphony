@@ -4,6 +4,7 @@
 
 mod env;
 pub mod error;
+pub mod events;
 pub mod preset;
 pub mod runner;
 pub mod spec;

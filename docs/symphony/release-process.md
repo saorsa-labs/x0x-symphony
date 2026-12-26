@@ -26,13 +26,15 @@ binaries.
    `x0x-symphony-signing`.
 5. `x0x-symphony-runner-shell` — depends on `saorsa-sandbox` and
    `x0x-symphony-core`.
-6. `x0x-symphony-workspace` — depends on `x0x-symphony-core`.
-7. `x0x-symphony-orchestrator` — depends on `x0x-symphony-core`,
+6. `x0x-symphony-runner-agent` — depends on `saorsa-sandbox`,
+   `x0x-symphony-core`, and `x0x-symphony-runner-shell`.
+7. `x0x-symphony-workspace` — depends on `x0x-symphony-core`.
+8. `x0x-symphony-orchestrator` — depends on `x0x-symphony-core`,
    `x0x-symphony-signing`, and `x0x-symphony-workspace`.
-8. `x0x-symphony-bin` — depends on `x0x-symphony-core`,
+9. `x0x-symphony-bin` — depends on `x0x-symphony-core`,
    `x0x-symphony-signing`, `saorsa-sandbox`,
    `x0x-symphony-tracker-x0x-crdt`, `x0x-symphony-runner-shell`,
-   `x0x-symphony-workspace`, and `x0x-symphony-orchestrator`; publish LAST.
+   `x0x-symphony-runner-agent`, `x0x-symphony-workspace`, and `x0x-symphony-orchestrator`; publish LAST.
 
 The `x0x-symphony-bin` package produces two binaries:
 
@@ -50,6 +52,7 @@ cargo publish --dry-run -p x0x-symphony-signing
 cargo publish --dry-run -p saorsa-sandbox
 cargo publish --dry-run -p x0x-symphony-tracker-x0x-crdt
 cargo publish --dry-run -p x0x-symphony-runner-shell
+cargo publish --dry-run -p x0x-symphony-runner-agent
 cargo publish --dry-run -p x0x-symphony-workspace
 cargo publish --dry-run -p x0x-symphony-orchestrator
 cargo publish --dry-run -p x0x-symphony-bin
@@ -78,6 +81,7 @@ cargo publish -p x0x-symphony-signing
 cargo publish -p saorsa-sandbox
 cargo publish -p x0x-symphony-tracker-x0x-crdt
 cargo publish -p x0x-symphony-runner-shell
+cargo publish -p x0x-symphony-runner-agent
 cargo publish -p x0x-symphony-workspace
 cargo publish -p x0x-symphony-orchestrator
 cargo publish -p x0x-symphony-bin

@@ -6,6 +6,10 @@ use clap::{Parser, Subcommand};
 use reqwest::StatusCode;
 use thiserror::Error;
 use x0x_symphony_core::{Issue, IssueDraft, WorkerCard};
+use x0x_symphony_runner_agent::{
+    discover::{installed_agents, local_model_servers, FoundAgent, FoundServer},
+    AgentsConfig,
+};
 
 use crate::{client, config::WorkflowConfig};
 
@@ -91,6 +95,8 @@ pub enum Commands {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// List the agents and local model servers this machine can use.
+    Agents,
     /// List daemon HTTP routes.
     Routes,
 }
@@ -228,6 +234,7 @@ impl Output {
 pub async fn run(command_line: CommandLine) -> Result<Output> {
     match &command_line.command {
         Commands::Config { command } => run_config(command),
+        Commands::Agents => run_agents(&command_line).await,
         command => run_daemon_command(&command_line, command).await,
     }
 }
@@ -311,7 +318,7 @@ async fn run_daemon_command(command_line: &CommandLine, command: &Commands) -> R
             Ok(Output::success(format_routes(&routes.routes)))
         }
         Commands::Issue { command } => run_issue(&client, command).await,
-        Commands::Config { .. } => Ok(Output::failure(
+        Commands::Agents | Commands::Config { .. } => Ok(Output::failure(
             "internal error: local command reached daemon dispatch\n",
         )),
     }
@@ -345,6 +352,41 @@ async fn run_issue(client: &client::SymphonyClient, command: &IssueCommand) -> R
             Ok(Output::success(format!("created {}\n", issue.identifier)))
         }
     }
+}
+
+/// Works without a daemon: it only looks at this machine.
+async fn run_agents(command_line: &CommandLine) -> Result<Output> {
+    let data_dir = client_options(command_line).resolved_data_dir()?;
+    let agents = match AgentsConfig::load(&data_dir) {
+        Ok(agents) => agents,
+        Err(error) => return Ok(Output::failure(format!("{error}\n"))),
+    };
+    let servers = local_model_servers(&agents).await;
+    Ok(Output::success(format_agents(
+        &installed_agents(&agents),
+        &servers,
+    )))
+}
+
+fn format_agents(agents: &[FoundAgent], servers: &[FoundServer]) -> String {
+    let mut lines = vec!["agents:".to_owned()];
+    for agent in agents {
+        let state = match (&agent.program, agent.needs_model) {
+            (None, _) => "not installed".to_owned(),
+            (Some(program), true) => format!("{} (set a model in agents.yaml)", program.display()),
+            (Some(program), false) => program.display().to_string(),
+        };
+        lines.push(format!("- {} [{}] {state}", agent.name, agent.title));
+    }
+    lines.push("model servers:".to_owned());
+    if servers.is_empty() {
+        lines.push("- none answered on this machine".to_owned());
+    }
+    for server in servers {
+        lines.push(format!("- {}", server.url));
+        lines.extend(server.models.iter().map(|model| format!("  - {model}")));
+    }
+    join_lines(&lines)
 }
 
 fn run_config(command: &ConfigCommand) -> Result<Output> {

@@ -8,7 +8,7 @@ on:
 
 # Do NOT cancel an in-flight release run — a half-published crate set is
 # the worst possible state. A new v* tag push queues behind the current run.
-# This workspace publishes 8 crates in sequence, so we must let each run finish.
+# This workspace publishes 9 crates in sequence, so we must let each run finish.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
@@ -613,13 +613,16 @@ jobs:
           # 5. Depends on saorsa-sandbox + x0x-symphony-core.
           publish_crate x0x-symphony-runner-shell
 
-          # 6. Depends on x0x-symphony-core.
+          # 6. Depends on saorsa-sandbox + x0x-symphony-core + x0x-symphony-runner-shell.
+          publish_crate x0x-symphony-runner-agent
+
+          # 7. Depends on x0x-symphony-core.
           publish_crate x0x-symphony-workspace
 
-          # 7. Depends on x0x-symphony-core + x0x-symphony-signing + x0x-symphony-workspace.
+          # 8. Depends on x0x-symphony-core + x0x-symphony-signing + x0x-symphony-workspace.
           publish_crate x0x-symphony-orchestrator
 
-          # 8. Depends on all of the above; publish LAST.
+          # 9. Depends on all of the above; publish LAST.
           publish_crate x0x-symphony-bin
 
-          echo "::notice::All 8 x0x-symphony crates published for ${{ steps.ver.outputs.version }}"
+          echo "::notice::All 9 x0x-symphony crates published for ${{ steps.ver.outputs.version }}"

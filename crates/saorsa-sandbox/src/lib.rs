@@ -23,8 +23,19 @@ use thiserror::Error;
 use tokio::process::Command;
 use x0x_symphony_core::IssueSource;
 
+#[cfg(unix)]
+mod confined;
+#[cfg(not(unix))]
+#[path = "confined_unsupported.rs"]
+mod confined;
 #[cfg(target_os = "linux")]
 pub mod linux;
+mod stop;
+mod strict;
+
+pub use confined::ConfinedChild;
+pub use stop::StopReport;
+pub use strict::StrictPolicy;
 
 /// Result alias for sandbox operations.
 pub type Result<T> = std::result::Result<T, Error>;

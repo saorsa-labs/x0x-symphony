@@ -15,9 +15,12 @@ authors.workspace = true
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "net", "process", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "process", "rt", "sync", "time"] }
 tracing = "0.1"
 x0x-symphony-core = { path = "../x0x-symphony-core", version = "0.2.0" }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", default-features = false, features = ["fs", "process", "signal"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4"
