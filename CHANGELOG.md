@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that its jobs may use. The lender can read what a job reads, so the project's
   git history is left out. While the lender is away the job waits, and no other
   model takes over.
+- Requests to a borrowed model are searched for keys that are easy to recognize:
+  those with a known beginning, private keys, signed tokens, and passwords in
+  addresses. The job waits instead of sending one. `made_up_keys` of a project in
+  `agents.yaml` lists those that are not real. Other passwords are not noticed.
 - `x0x-symphony agents` lists the agents and local model servers on this
   machine.
 - `saorsa_sandbox::StrictPolicy` and `ConfinedChild`.

@@ -1,7 +1,7 @@
 //! The [`Runner`] for agents.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -127,10 +127,26 @@ impl AgentRunner {
         self
     }
 
+    /// Passwords and keys that are not real, so that a borrowed model may see
+    /// them.
+    #[must_use]
+    pub fn with_made_up_keys(mut self, keys: BTreeSet<String>) -> Self {
+        if let Some(model) = &mut Arc::make_mut(&mut self.agent).model {
+            model.made_up_keys = keys;
+        }
+        self
+    }
+
     /// The name of the borrowed model that the agent uses, if it does.
     #[must_use]
     pub fn loan(&self) -> Option<&str> {
         self.agent.loan()
+    }
+
+    /// The passwords and keys that a borrowed model may see.
+    #[must_use]
+    pub fn made_up_keys(&self) -> Option<&BTreeSet<String>> {
+        self.agent.model.as_ref().map(|model| &model.made_up_keys)
     }
 
     /// Check that a job could start: sandbox, model and program are there.

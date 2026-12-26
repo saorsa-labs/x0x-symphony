@@ -18,6 +18,7 @@ pub mod lending;
 pub mod output;
 pub mod permission;
 mod runner;
+mod secrets;
 mod session;
 mod terms;
 mod usage;

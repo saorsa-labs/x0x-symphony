@@ -35,6 +35,7 @@ use crate::{
     discover::read_models,
     door::{new_token, same_token, Door},
     hosted::asked_of_provider,
+    secrets::{secret_in, Found},
     terms::Meter,
     usage::{ask_for_usage, asked_model, UsageScan},
     Error, Result,
@@ -78,6 +79,7 @@ struct Rules {
     hosted_tools: bool,
     /// Whether a friend lends the model.
     borrowed: bool,
+    made_up_keys: BTreeSet<String>,
     model: String,
     allow: BTreeSet<String>,
     forward_headers: BTreeSet<String>,
@@ -154,6 +156,7 @@ impl Gateway {
             api: model.api,
             hosted_tools: model.hosted_tools,
             borrowed: model.loan.is_some(),
+            made_up_keys: model.made_up_keys.clone(),
             model: model.id.clone(),
             also: model.also.clone(),
             allow: allow.clone(),
@@ -315,6 +318,7 @@ impl Rules {
         }
         if let Some(count) = &mut count {
             self.check_body(&body, named, for_other_model)?;
+            self.check_secrets(&body)?;
             // Other APIs always say what an answer used, or refuse this field.
             if self.meter.needs_tokens() && path_of(target).ends_with("/completions") {
                 body = ask_for_usage(&body).map_or(body, Bytes::from);
@@ -532,6 +536,37 @@ impl Rules {
                 ))
             }
         }
+    }
+
+    /// Stop the job before a friend's machine sees a password or a key.
+    // The refusal is what the caller needs, and it is not kept.
+    #[allow(clippy::result_large_err)]
+    fn check_secrets(&self, request: &[u8]) -> std::result::Result<(), Response<Body>> {
+        if !self.borrowed {
+            return Ok(());
+        }
+        let found = secret_in(request, &self.made_up_keys)
+            .map_err(|()| refusal(StatusCode::BAD_REQUEST, "the request is not JSON"))?;
+        let Some(Found { kind, after }) = found else {
+            return Ok(());
+        };
+        // Where it was is only for the owner's own proof.
+        let place = if after.is_empty() {
+            kind.to_owned()
+        } else {
+            format!("{kind} in {after}")
+        };
+        (self.refused)("secret", &place);
+        self.meter.wait(format!(
+            "the job was about to send what looks like {kind} to the borrowed model {}. The \
+             request was not sent. If it is made up, the project's owner can list it in \
+             made_up_keys in agents.yaml",
+            self.model
+        ));
+        Err(refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the request has a password or a key in it",
+        ))
     }
 
     /// What to tell the owner if this error means that their model does not
@@ -783,6 +818,7 @@ mod tests {
         let (url, seen) = upstream(answer).await;
         let model = ModelSpec {
             loan: None,
+            made_up_keys: BTreeSet::new(),
             url,
             api,
             hosted_tools,

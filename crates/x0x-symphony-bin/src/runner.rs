@@ -73,10 +73,11 @@ impl ConfiguredRunner {
             if !agents.allow_workflow_hooks {
                 refuse_hooks(workflow)?;
             }
-            let runner = AgentRunner::for_workflow(&agents, runner, data_dir)?;
+            let mut runner = AgentRunner::for_workflow(&agents, runner, data_dir)?;
             if let Some(loan) = runner.loan() {
                 let project = workflow.pointer("/workspace/project");
-                agents.check_loan(loan, project.and_then(Value::as_str))?;
+                let project = agents.check_loan(loan, project.and_then(Value::as_str))?;
+                runner = runner.with_made_up_keys(project.made_up_keys.clone());
             }
             runner.check_ready()?;
             return Ok(Self::Agent(Box::new(runner)));

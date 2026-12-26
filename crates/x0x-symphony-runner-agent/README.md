@@ -271,8 +271,15 @@ What a lender can do:
   your friend's machine: your files, the agent's work and what its commands print.
   So a job has to name a project, and that project has to list the loan. The copy
   that the job works on never has the project's git history, whatever `history`
-  says. A job that began with a copy that has it is not continued. Outgoing requests are **not** searched for passwords or keys, and files
-  that git tracks are copied even if they hold some.
+  says. A job that began with a copy that has it is not continued. Files that git
+  tracks are copied even if they hold passwords or keys.
+- **See keys that the gateway misses.** Before a request leaves this
+  machine, the gateway looks through it for keys that begin in a known way (GitHub,
+  AWS, Slack and others), private keys, signed tokens, and addresses such as
+  `postgres://user:password@host`. If it finds one, nothing is sent and the job
+  waits. It does **not** notice other passwords, such as `password = "..."`, and
+  an agent that wants to hide a key can write it differently. So keep real ones out
+  of a project that you share this way.
 - **Steer the agent.** Whoever runs the model decides what it answers, and nobody
   can check from afar which model that is. The agent stays in the strict sandbox.
   An agent with `hosts` or `listen` cannot use a borrowed model, because that
@@ -282,6 +289,22 @@ What to know:
 
 - x0x connects you only with agents that you trust: `x0x trust set AGENT trusted`.
   That also lets this agent's messages wake agents that you enrolled in x0x.
+- **When a job waits because of a key**, `activity.jsonl` in its proof says what kind
+  it was and the name it was given to. That entry never has the key itself. Remove
+  a real one from the project and from the job's copy, or the job stops there again.
+  If it is made up, for example for a test, list it in `made_up_keys` of the
+  project, whole: the key, only the password of an address, or the first line of a
+  private key. Of an `OPENSSH` key it is the second line, because many keys have the
+  same first one. Then restart `x0x-symphonyd` and let the job go on with
+  `x0x-symphony resume`.
+
+  ```yaml
+  projects:
+    app:
+      folder: ~/code/app
+      loans: [kestrel]
+      made_up_keys: [not-a-real-password]
+  ```
 - **When the lender is away**, ends the loan or has no share left for today, the
   job waits and says why. `x0x-symphony resume` lets it go on. That renews the
   job's own limits only if it had reached one too. No other model
@@ -312,7 +335,8 @@ What to know:
   on the allowed list.
 
 - What the agent sends to its model leaves the sandbox. The gateway limits where
-  it goes, not what it says.
+  it goes, not what it says. Only on the way to a borrowed model does it look for
+  keys.
 - If the runner itself is killed, the agent ends too and both ways out are gone.
   A process that the agent detached can go on inside the sandbox, and the private
   home stays in the temporary folder. It holds no real sign-in.

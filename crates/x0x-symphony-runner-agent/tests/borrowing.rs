@@ -502,6 +502,40 @@ mod jobs {
     }
 
     #[tokio::test]
+    async fn a_key_does_not_reach_the_lender() {
+        let setup = setup(DayLimits::default()).await;
+        setup.borrow().await;
+        let key: String = ["ghp", "_"].concat() + &"aB3dE5gH7jK9".repeat(3);
+        let mut job = job(
+            &setup,
+            &format!("GITHUB_TOKEN={key}"),
+            &format!("while true; do {ASK}; done"),
+        );
+        let mut session = job.start().await.expect("start");
+        let events = job.runner.stream_events(&session);
+        let turn = job.runner.run_turn(&mut session, Prompt::new("go")).await;
+        let turn = turn.expect("turn");
+        waited(&turn, "a GitHub token to the borrowed model kestrel");
+        job.runner.stop(&session.id).await.expect("stop");
+        assert_eq!(setup.model.asked.lock().expect("lock").len(), 0);
+        let log: Vec<_> = events
+            .filter_map(|event| async { event.message })
+            .collect()
+            .await;
+        let log = log.concat();
+        assert!(log.contains("a GitHub token in GITHUB_TOKEN"), "{log}");
+        assert!(!format!("{log}{turn:?}").contains(&key[4..]), "{log}");
+
+        // Its owner says that it is made up, and lets the job go on.
+        resume(&setup);
+        job.runner = job.runner.with_made_up_keys([key].into());
+        let once = job.work.path().join("agent.sh");
+        std::fs::write(once, ASK).expect("script");
+        assert_eq!(job.run().await.status, TurnStatus::Succeeded);
+        assert_eq!(setup.model.asked.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_job_waits_when_todays_share_is_used_up() {
         let limits = DayLimits {
             requests: Some(2),

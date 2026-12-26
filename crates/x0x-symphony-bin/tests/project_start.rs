@@ -145,6 +145,36 @@ async fn work_that_cannot_be_listed_is_not_handed_over() -> Result<(), Box<dyn E
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn a_borrowed_model_may_see_the_made_up_keys_of_its_project() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let data = TempDir::new()?;
+    let agents = json!({
+        "agents": {"test": {
+            "programs": ["/bin/sh"], "protocol": "lines", "model": {"loan": "kestrel"},
+            "allow": ["POST /chat/completions"],
+        }},
+        "projects": {
+            "app": {"folder": "/app", "loans": ["kestrel"], "made_up_keys": ["not-real"]},
+            "other": {"folder": "/other", "loans": ["kestrel"], "made_up_keys": ["another"]},
+        },
+    });
+    let file = data.path().join("agents.yaml");
+    fs::write(&file, agents.to_string())?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let workflow = json!({
+        "runner": {"kind": "agent", "agent": "test"}, "workspace": {"project": "app"},
+    });
+    let ConfiguredRunner::Agent(runner) = ConfiguredRunner::from_workflow(&workflow, data.path())?
+    else {
+        return Err("not an agent".into());
+    };
+    let keys: Vec<_> = runner.made_up_keys().into_iter().flatten().collect();
+    assert_eq!(keys, ["not-real"]);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn an_agent_in_the_sandbox_cannot_hide_a_change() -> Result<(), Box<dyn Error>> {
     let owner = json!({"agents": {"test": {
