@@ -23,9 +23,13 @@ use x0x_symphony_orchestrator::{
     reap_old_proofs, Clock, DispatchEvent, Orchestrator, SystemClock, TrustClient, X0xdTrustClient,
     DISPATCH_EVENT_CHANNEL_CAPACITY,
 };
+use x0x_symphony_runner_agent::lending::Lending;
 use x0x_symphony_signing::{SigningClient, SigningPolicy, TrustedKeyResolver, X0xdClient};
 use x0x_symphony_tracker_x0x_crdt::{WorkerViewProvider, X0xCrdtTracker};
 use x0x_symphony_workspace::Manager;
+
+/// How long x0xd has to hear, when we stop, that the loans are closed.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Parser)]
 #[command(name = "x0x-symphonyd")]
@@ -121,6 +125,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     run_startup_maintenance(&tracker, &orchestrator).await?;
 
+    let bound = bind_http(bind_addr, &data_dir).await?;
+    let lending = open_loans(&data_dir, &workflow.signing.x0xd_url);
     let app = build_app(AppComponents {
         tracker,
         orchestrator: orchestrator.clone(),
@@ -132,8 +138,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
         approval_ttl: workflow.security.approval_ttl,
         data_dir: data_dir.clone(),
         workspace,
+        lending: lending.clone(),
     });
-    let bound = bind_http(bind_addr, &data_dir).await?;
     info!(
         bind = %bound.actual_addr,
         port_file = %bound.port_file.display(),
@@ -143,23 +149,49 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "x0x-symphonyd started"
     );
 
+    serve(orchestrator, bound.listener, app, lending).await
+}
+
+/// Open the models lent to friends, and look after them from now on. Jobs do
+/// not depend on it, so the daemon goes on if this fails.
+fn open_loans(data_dir: &Path, x0xd_url: &str) -> Option<Arc<Lending>> {
+    let lending = Lending::new(data_dir, x0xd_url, x0xd_api_token())
+        .inspect_err(|error| warn!(%error, "this daemon lends no models"));
+    let lending = Arc::new(lending.ok()?);
+    tokio::spawn({
+        let lending = lending.clone();
+        async move { lending.keep().await }
+    });
+    Some(lending)
+}
+
+/// Run until somebody stops the daemon, or a part of it fails.
+async fn serve(
+    orchestrator: Arc<Orchestrator<X0xCrdtTracker, ConfiguredRunner, Manager>>,
+    listener: TcpListener,
+    app: axum::Router,
+    lending: Option<Arc<Lending>>,
+) -> anyhow::Result<()> {
     let shutdown_orchestrator = orchestrator.clone();
     let shutdown = async move {
         wait_for_shutdown_signal().await;
         let signaled = shutdown_orchestrator.shutdown().await;
         info!(signaled, "orchestrator shutdown requested");
     };
-    let server = axum::serve(bound.listener, app).with_graceful_shutdown(shutdown);
+    let server = axum::serve(listener, app).with_graceful_shutdown(shutdown);
 
-    tokio::select! {
-        result = orchestrator.run() => {
-            result.context("orchestrator failed")?;
-        }
-        result = server => {
-            result.context("HTTP server failed")?;
+    let result = tokio::select! {
+        result = orchestrator.run() => result.map(drop).context("orchestrator failed"),
+        result = server => result.context("HTTP server failed"),
+    };
+    if let Some(lending) = lending {
+        // x0xd may be gone too, and must not hold us up.
+        let closed = tokio::time::timeout(CLOSE_LIMIT, lending.close()).await;
+        if closed.is_err() {
+            warn!("x0xd was not told in time that the loans are closed");
         }
     }
-    Ok(())
+    result
 }
 
 struct BoundHttp {
@@ -195,6 +227,7 @@ struct AppComponents {
     approval_ttl: Duration,
     data_dir: PathBuf,
     workspace: Arc<Manager>,
+    lending: Option<Arc<Lending>>,
 }
 
 fn build_app(components: AppComponents) -> axum::Router {
@@ -212,6 +245,7 @@ fn build_app(components: AppComponents) -> axum::Router {
     .with_proofs_dir(components.proofs_dir)
     .with_data_dir(components.data_dir)
     .with_results(components.workspace.results())
+    .with_lending(components.lending)
     .with_signing_client(Some(components.signing_client))
     .with_worker_discovery(Some(api_worker_discovery))
     .with_approval_ttl(components.approval_ttl);

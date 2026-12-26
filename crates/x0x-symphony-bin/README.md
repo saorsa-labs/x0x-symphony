@@ -7,7 +7,8 @@ Daemon and CLI binaries for x0x-symphony.
 - `x0x-symphony` talks to that daemon for task, claim, handoff, status,
   workers, approvals, proofs, issue creation, config, and route inspection
   commands. `review`, `keep` and `discard` show the finished work of a job, put
-  it on a new branch of your project, or throw it away. It also validates and prints workflow configuration locally.
+  it on a new branch of your project, or throw it away.
+  `lend`, `loans` and `unlend` lend a model on this machine to a friend. It also validates and prints workflow configuration locally.
 
 The event stream is daemon-local: API mutations and dispatch/approval events
 broadcast through in-process SSE, and all clients receive periodic heartbeat

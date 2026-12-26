@@ -365,7 +365,22 @@ fn unknown(file: &Path, error: &dyn std::fmt::Display) -> Error {
     ))
 }
 
-fn write(file: &Path, text: &[u8]) -> std::io::Result<()> {
+/// What a file of ours holds, or the default as long as there is none.
+pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(file: &Path) -> Result<T> {
+    match std::fs::read(file) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| {
+            Error::config(
+                file.display().to_string(),
+                format!("cannot be read: {error}"),
+            )
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(Error::io(file, error)),
+    }
+}
+
+/// Replace a file, whole or not at all. Only its owner can read it.
+pub(crate) fn write(file: &Path, text: &[u8]) -> std::io::Result<()> {
     let folder = file.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(folder)?;
     let mut new = tempfile::NamedTempFile::new_in(folder)?;

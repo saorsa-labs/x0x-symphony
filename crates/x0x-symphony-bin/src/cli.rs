@@ -14,6 +14,10 @@ use x0x_symphony_workspace::{Kept, Review};
 
 use crate::{client, config::WorkflowConfig};
 
+mod loans;
+
+pub use loans::LendArgs;
+
 /// Result alias for CLI dispatch.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -78,6 +82,15 @@ pub enum Commands {
     /// Throw the finished work of a job away.
     Discard {
         /// Issue id of the job.
+        id: String,
+    },
+    /// Lend a model on this machine to a friend, over x0x.
+    Lend(LendArgs),
+    /// List the models you lend, and what was used of them today.
+    Loans,
+    /// Take a lent model back.
+    Unlend {
+        /// Id of the loan, as `loans` shows it.
         id: String,
     },
     /// Record a handoff for a claimed task.
@@ -288,16 +301,19 @@ async fn run_daemon_command(command_line: &CommandLine, command: &Commands) -> R
         }
         Commands::Review { id } => {
             let review = client.review(id).await;
-            work_output(review.map(|review| format_review(id, &review)))
+            daemon_output(review.map(|review| format_review(id, &review)))
         }
         Commands::Keep { id } => {
             let kept = client.keep(id, None).await;
-            work_output(kept.map(|kept| format_kept(&kept)))
+            daemon_output(kept.map(|kept| format_kept(&kept)))
         }
         Commands::Discard { id } => {
             let discarded = client.discard(id).await;
-            work_output(discarded.map(|_| "Thrown away.\n".to_owned()))
+            daemon_output(discarded.map(|_| "Thrown away.\n".to_owned()))
         }
+        Commands::Lend(args) => loans::lend(&client, args).await,
+        Commands::Loans => loans::loans(&client).await,
+        Commands::Unlend { id } => loans::unlend(&client, id).await,
         Commands::Handoff { id, message, file } => {
             let response = client.handoff(id, message.clone(), file.clone()).await?;
             let line = if response.recorded {
@@ -315,34 +331,7 @@ async fn run_daemon_command(command_line: &CommandLine, command: &Commands) -> R
             let workers = client.workers().await?;
             Ok(Output::success(format_workers(&workers)))
         }
-        Commands::Approvals { command } => match command {
-            ApprovalsCommand::List => {
-                let pending = client.approvals_pending().await?;
-                Ok(Output::success(format_pending_approvals(&pending)))
-            }
-            ApprovalsCommand::Approve {
-                id,
-                expected_hash,
-                expected_signer,
-            } => match client
-                .approve(id, expected_hash.as_deref(), expected_signer.as_deref())
-                .await
-            {
-                Ok(event) => Ok(Output::success(format!("{} approved\n", event.issue_id))),
-                Err(error) => approval_error_output(error),
-            },
-            ApprovalsCommand::Deny {
-                id,
-                expected_hash,
-                expected_signer,
-            } => match client
-                .deny(id, expected_hash.as_deref(), expected_signer.as_deref())
-                .await
-            {
-                Ok(event) => Ok(Output::success(format!("{} denied\n", event.issue_id))),
-                Err(error) => approval_error_output(error),
-            },
-        },
+        Commands::Approvals { command } => run_approvals(&client, command).await,
         Commands::Proofs { command } => match command {
             ProofsCommand::List => {
                 let proofs = client.proofs().await?;
@@ -374,14 +363,51 @@ fn approval_error_output(error: client::Error) -> Result<Output> {
 }
 
 /// The daemon's reason alone, as it can name an agent's files.
-fn work_output(text: client::Result<String>) -> Result<Output> {
+fn daemon_output(text: client::Result<String>) -> Result<Output> {
     match text {
         Ok(text) => Ok(Output::success(text)),
         Err(client::Error::Http { status, body }) => match daemon_error_detail(&body) {
-            Some(why) => Ok(Output::failure(format!("{}\n", printable(why.trim(), &[])))),
+            Some(why) => Ok(Output::failure(format!(
+                "{}\n",
+                printable(why.trim(), LAYOUT)
+            ))),
             None => Err(client::Error::Http { status, body }.into()),
         },
         Err(error) => Err(error.into()),
+    }
+}
+
+async fn run_approvals(
+    client: &client::SymphonyClient,
+    command: &ApprovalsCommand,
+) -> Result<Output> {
+    match command {
+        ApprovalsCommand::List => {
+            let pending = client.approvals_pending().await?;
+            Ok(Output::success(format_pending_approvals(&pending)))
+        }
+        ApprovalsCommand::Approve {
+            id,
+            expected_hash,
+            expected_signer,
+        } => match client
+            .approve(id, expected_hash.as_deref(), expected_signer.as_deref())
+            .await
+        {
+            Ok(event) => Ok(Output::success(format!("{} approved\n", event.issue_id))),
+            Err(error) => approval_error_output(error),
+        },
+        ApprovalsCommand::Deny {
+            id,
+            expected_hash,
+            expected_signer,
+        } => match client
+            .deny(id, expected_hash.as_deref(), expected_signer.as_deref())
+            .await
+        {
+            Ok(event) => Ok(Output::success(format!("{} denied\n", event.issue_id))),
+            Err(error) => approval_error_output(error),
+        },
     }
 }
 

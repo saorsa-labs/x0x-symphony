@@ -2,6 +2,7 @@
 
 use std::{
     convert::Infallible,
+    future::Future,
     net::SocketAddr,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -20,7 +21,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use futures_util::{stream, Stream};
@@ -34,7 +35,10 @@ use x0x_symphony_core::{
     IssueSource, ReleaseReason, ReleaseReasonCode, SignatureEnvelope, SignatureProvenance, Tracker,
     VerificationNotice, WorkerCard, APPROVAL_CONTEXT, SIGN_ALGORITHM,
 };
-use x0x_symphony_runner_agent::Renewal;
+use x0x_symphony_runner_agent::{
+    lending::{Ended, Lending, LoanView, NewLoan},
+    Renewal,
+};
 use x0x_symphony_signing::SigningClient;
 use x0x_symphony_tracker_x0x_crdt::WorkerViewProvider;
 use x0x_symphony_workspace::{Kept, Results, Review};
@@ -64,6 +68,8 @@ pub struct AppState {
     data_dir: Option<PathBuf>,
     /// Finished work, when jobs start from a project.
     results: Option<Results>,
+    /// The models lent to friends.
+    lending: Option<Arc<Lending>>,
     events_tx: broadcast::Sender<EventNotice>,
 }
 
@@ -169,6 +175,24 @@ pub struct ResumeResponse {
 pub struct DiscardResponse {
     /// Issue id.
     pub id: String,
+}
+
+/// Response for a model that is now lent.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LendResponse {
+    /// The new loan.
+    pub loan: LoanView,
+    /// The x0x agent that lends it. The friend has to trust this one.
+    pub lender: String,
+}
+
+/// Response for a loan that was taken back.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UnlendResponse {
+    /// Id of the loan.
+    pub id: String,
+    /// What x0xd knows of it. The friend is cut off in any case.
+    pub ended: Ended,
 }
 
 /// Optional payload of `/symphony/tasks/{id}/keep`.
@@ -311,6 +335,9 @@ pub enum Error {
     /// Finished work could not be shown, kept or thrown away.
     #[error(transparent)]
     Work(#[from] x0x_symphony_workspace::Error),
+    /// A model could not be lent, or a loan not taken back.
+    #[error(transparent)]
+    Lending(#[from] x0x_symphony_runner_agent::Error),
     /// The thread that looked after finished work died.
     #[error("finished work: {0}")]
     WorkStopped(#[from] tokio::task::JoinError),
@@ -383,6 +410,7 @@ impl AppState {
             approval_ttl: DEFAULT_APPROVAL_TTL,
             data_dir: None,
             results: None,
+            lending: None,
             events_tx,
         }
     }
@@ -432,6 +460,20 @@ impl AppState {
     pub fn with_results(mut self, results: Option<Results>) -> Self {
         self.results = results;
         self
+    }
+
+    /// Return a copy that can lend models to friends.
+    #[must_use]
+    pub fn with_lending(mut self, lending: Option<Arc<Lending>>) -> Self {
+        self.lending = lending;
+        self
+    }
+
+    fn lending(&self) -> Result<Arc<Lending>, Error> {
+        self.lending.clone().ok_or_else(|| {
+            let why = "this daemon lends no models. Its log says why";
+            Error::ServiceUnavailable(why.to_owned())
+        })
     }
 
     /// Ask for the finished work of `id`. The tracker is not needed for it.
@@ -552,6 +594,8 @@ pub fn build_router(state: AppState) -> Router {
             "/symphony/tasks/{id}/work",
             get(review_work).delete(discard_work),
         )
+        .route("/symphony/loans", get(loans).post(lend))
+        .route("/symphony/loans/{id}", delete(unlend))
         .route("/symphony/status", get(status))
         .route("/symphony/workers", get(workers))
         .route("/symphony/events", get(events))
@@ -824,6 +868,41 @@ async fn discard_work(
         .await?;
     state.notify_task_changed(&id);
     Ok(Json(DiscardResponse { id }))
+}
+
+async fn loans(State(state): State<AppState>) -> Result<Json<Vec<LoanView>>, Error> {
+    Ok(Json(state.lending()?.loans().await))
+}
+
+async fn lend(
+    State(state): State<AppState>,
+    Json(wish): Json<NewLoan>,
+) -> Result<Json<LendResponse>, Error> {
+    let lending = state.lending()?;
+    let loan = to_the_end(async move { lending.lend(wish).await }).await?;
+    Ok(Json(LendResponse {
+        loan,
+        lender: state.agent_id.to_string(),
+    }))
+}
+
+async fn unlend(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<UnlendResponse>, Error> {
+    let lending = state.lending()?;
+    let loan = id.clone();
+    let ended = to_the_end(async move { lending.end(&loan).await }).await?;
+    Ok(Json(UnlendResponse { id, ended }))
+}
+
+/// Finish the work even if the client hangs up, so that no loan is half made or
+/// half taken back.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = x0x_symphony_runner_agent::Result<T>> + Send + 'static,
+) -> Result<T, Error> {
+    let done = tokio::spawn(work).await;
+    Ok(done.map_err(|error| Error::ServiceUnavailable(error.to_string()))??)
 }
 
 async fn handoff_issue(
@@ -1192,19 +1271,25 @@ pub async fn sign_approval_event(
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
+        use x0x_symphony_runner_agent::Error as Lending;
         let status = match self {
-            Self::NotFound(_) | Self::NoWork(_) => StatusCode::NOT_FOUND,
+            Self::NotFound(_) | Self::NoWork(_) | Self::Lending(Lending::UnknownLoan(_)) => {
+                StatusCode::NOT_FOUND
+            }
             Self::Conflict(_) | Self::Work(x0x_symphony_workspace::Error::Work(_)) => {
                 StatusCode::CONFLICT
             }
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
-            Self::BadRequest(_) | Self::InvalidBind { .. } | Self::NonLoopbackBind(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::Lending(Lending::X0x(_)) => StatusCode::BAD_GATEWAY,
+            Self::BadRequest(_)
+            | Self::InvalidBind { .. }
+            | Self::NonLoopbackBind(_)
+            | Self::Lending(Lending::Config { .. }) => StatusCode::BAD_REQUEST,
             Self::Io { .. }
             | Self::Tracker(_)
             | Self::Signing(_)
             | Self::Work(_)
+            | Self::Lending(_)
             | Self::WorkStopped(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = Json(json!({ "error": self.to_string() }));
@@ -1391,10 +1476,12 @@ impl From<&SignatureProvenance> for PendingApprovalProvenance {
 
 fn route_infos() -> Vec<RouteInfo> {
     [
+        ("DELETE", "/symphony/loans/{id}"),
         ("DELETE", "/symphony/tasks/{id}/work"),
         ("GET", "/health"),
         ("GET", "/symphony/approvals/pending"),
         ("GET", "/symphony/events"),
+        ("GET", "/symphony/loans"),
         ("GET", "/symphony/proofs"),
         ("GET", "/symphony/proofs/{issue_id}/{ts}/manifest.json"),
         ("GET", "/symphony/proofs/{issue_id}/{ts}/stdout.log"),
@@ -1410,6 +1497,7 @@ fn route_infos() -> Vec<RouteInfo> {
         ("POST", "/symphony/claim/{id}"),
         ("POST", "/symphony/handoff/{id}"),
         ("POST", "/symphony/issues"),
+        ("POST", "/symphony/loans"),
         ("POST", "/symphony/tasks/{id}/keep"),
         ("POST", "/symphony/tasks/{id}/resume"),
     ]

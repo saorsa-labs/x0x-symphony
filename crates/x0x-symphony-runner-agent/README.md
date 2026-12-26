@@ -182,6 +182,67 @@ If the issue came from somebody else, approve it again with
 Permission answers are for convenience and for the record. They are not a
 security boundary, because an agent may not ask.
 
+## Lending a model
+
+You can lend a model on this machine to a friend who also uses x0x:
+
+```bash
+x0x-symphony lend MODEL --to FRIEND --days 30 --requests-per-day 200
+x0x-symphony loans
+x0x-symphony unlend ID
+```
+
+`FRIEND` is an x0x agent id or the name of a contact. The command shows the terms
+and asks once. If the friend's machine is off, that can take up to 45 seconds, and
+x0x tells them once they are back. Both machines need three things from x0x, and `lend` says so when
+one is missing on yours:
+
+- an owner: `x0x user-id create`, then restart x0xd (only the lender),
+- `enabled = true` under `[connect]` in x0xd's `connect-acl.toml`, then restart
+  x0xd,
+- the friend trusts the lender's agent: `x0x trust set AGENT trusted`. The lender
+  does not have to trust the friend.
+
+What the friend gets:
+
+- **One port, one model.** Each loan has a port of its own on this machine, and an
+  x0x grant for this friend and this port only. Behind it are `GET /loan` (the
+  terms), `GET /v1/models` (this model) and `POST /v1/chat/completions`, all with
+  the loan's key.
+- **Plain requests.** A request is built anew from the fields that are known to be
+  harmless, so the server's own switches stay out of reach. Links and tools that
+  the server would run are refused. An answer can be asked to have at most 16384
+  tokens. Of the answer, its choices and its token counts go on, but not the
+  model's file name or the server's version and settings.
+- **Taking turns.** Lent models work on one request at a time, for all friends
+  together. Others wait up to two minutes. One answer takes half an hour at most, and a
+  friend who stops reading it for a minute loses it.
+- **Daily limits.** Requests and tokens are counted from midnight UTC. An answer
+  that broke off, or whose server does not state its tokens, counts as a long one.
+  What a friend asks is neither logged nor saved; only the counts are.
+- **An end.** `unlend` closes the port first, so a running answer stops too, and
+  then has x0xd forget the loan, which is tried until it works. Revoking the grant
+  in x0x also ends the loan, within half a minute.
+
+What to know:
+
+- Only a model server on this machine can be lent, and Ollama's cloud models are
+  refused. Another server that quietly passes requests on to a cloud cannot be
+  recognized; `lend` reminds you of it.
+- A friend shares the model server's memory of recent prompts with you. How fast
+  an answer begins can tell them whether somebody asked something that starts the
+  same way.
+- The daemon does not know how busy the machine is, or whether it runs on battery.
+- If the daemon is killed, or x0xd does not answer while it stops, x0x still lets
+  the friend through to the loan's port. Nothing listens there until the next start, unless another
+  program takes this very port, between 28000 and 28999.
+- Loans belong to the x0x agent that gave them and to one running daemon per data
+  folder. With another agent, or in a second daemon, they stay closed.
+- The key that comes with a loan is the grant's id, which programs with access to
+  x0xd on either machine can read.
+
+Using a loan in a job is the next step and not here yet.
+
 ## Limits
 
 - On macOS any program can read the environment and arguments that the owner's
