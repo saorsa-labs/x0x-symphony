@@ -14,6 +14,9 @@ readme = "README.md"
 
 [dependencies]
 async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "process", "time", "rt"] }
 tracing = "0.1"
@@ -23,7 +26,6 @@ x0x-symphony-core = { path = "../x0x-symphony-core", version = "0.2.0" }
 nix = { version = "0.30", default-features = false, features = ["process", "signal"] }
 
 [dev-dependencies]
-tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "time"] }
 
 [lints]

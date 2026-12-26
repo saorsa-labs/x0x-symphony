@@ -2,7 +2,7 @@ use std::error::Error;
 
 use axum::{
     extract::Path,
-    http::StatusCode,
+    http::{Method, StatusCode},
     routing::{get, post},
     Json, Router,
 };
@@ -220,6 +220,32 @@ async fn approvals_conflict_is_operator_friendly() -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
+#[tokio::test]
+async fn finished_work_snapshots() -> Result<(), Box<dyn Error>> {
+    let daemon = spawn_stub_daemon().await?;
+    let ask = |args: &[&str]| {
+        let mut all = vec!["x0x-symphony", "--server", &daemon.server];
+        all.extend(["--token", "stub-token"]);
+        all.extend(args);
+        CommandLine::try_parse_from(all).map(cli::run)
+    };
+    let kept = "Kept on branch symphony/XSY-0001 (2 files). Nothing else in your project changed. \
+                To take it over: git merge symphony/XSY-0001\n";
+    for (args, stdout) in [
+        (
+            &["review", "XSY-0001"][..],
+            "Write daemon\nKept on branch symphony/XSY-0001.\n",
+        ),
+        (&["keep", "XSY-0001"], kept),
+        (&["discard", "XSY-0001"], "Thrown away.\n"),
+    ] {
+        assert_eq!(ask(args)?.await?, cli::Output::success(stdout));
+    }
+    let refused = ask(&["keep", "XSY-0002"])?.await?;
+    assert_eq!(refused, cli::Output::failure("not reviewed\n"));
+    Ok(())
+}
+
 #[test]
 fn workers_help_snapshot() -> Result<(), Box<dyn Error>> {
     assert_eq!(
@@ -399,6 +425,11 @@ async fn spawn_stub_daemon() -> Result<StubDaemon, Box<dyn Error>> {
     let app = Router::new()
         .route("/symphony/tasks", get(stub_tasks))
         .route("/symphony/tasks/{id}", get(stub_task_detail))
+        .route(
+            "/symphony/tasks/{id}/work",
+            get(stub_work).delete(stub_work),
+        )
+        .route("/symphony/tasks/{id}/keep", post(stub_keep))
         .route("/symphony/status", get(stub_status))
         .route("/symphony/workers", get(stub_workers))
         .route("/symphony/routes", get(stub_routes))
@@ -488,6 +519,35 @@ async fn stub_task_detail(Path(id): Path<String>) -> (StatusCode, Json<serde_jso
             "approval_summary": {"events": 0, "consumed": 0, "has_deny": false}
         })),
     )
+}
+
+async fn stub_work(method: Method, Path(id): Path<String>) -> Json<serde_json::Value> {
+    Json(if method == Method::DELETE {
+        json!({ "id": id })
+    } else {
+        json!({
+            "title": "Write daemon",
+            "agent": "grok",
+            "summary": null,
+            "version": "",
+            "files": [],
+            "diff": "",
+            "diff_cut": false,
+            "notes": [],
+            "branch": format!("symphony/{id}")
+        })
+    })
+}
+
+async fn stub_keep(Path(id): Path<String>) -> (StatusCode, Json<serde_json::Value>) {
+    if id == "XSY-0001" {
+        let kept = json!({ "branch": format!("symphony/{id}"), "files": 2 });
+        (StatusCode::OK, Json(kept))
+    } else {
+        // Not every control character is escaped in JSON.
+        let error = json!({ "error": "not\u{9b} reviewed\n" });
+        (StatusCode::CONFLICT, Json(error))
+    }
 }
 
 async fn stub_status() -> Json<serde_json::Value> {

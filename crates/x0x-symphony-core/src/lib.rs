@@ -43,5 +43,6 @@ pub use workers::{
 };
 pub use workflow::{Hook, HookName, LifecycleHooks, WorkflowDefinition, WorkflowPath};
 pub use workspace::{
-    HookEnv, HookOutcome, HookStatus, RefusedWorkspace, Workspace, WorkspaceHandle, WorkspaceScan,
+    FinishedWork, HookEnv, HookOutcome, HookStatus, RefusedWorkspace, Workspace, WorkspaceHandle,
+    WorkspaceScan,
 };

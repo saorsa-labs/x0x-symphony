@@ -9,6 +9,7 @@ use std::{
 };
 
 use axum::{
+    body::Bytes,
     extract::{OriginalUri, Path as AxumPath, Query, State},
     http::{
         header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
@@ -36,6 +37,7 @@ use x0x_symphony_core::{
 use x0x_symphony_runner_agent::Renewal;
 use x0x_symphony_signing::SigningClient;
 use x0x_symphony_tracker_x0x_crdt::WorkerViewProvider;
+use x0x_symphony_workspace::{Kept, Results, Review};
 
 const AUTH_ERROR: &str = "missing or invalid Authorization: Bearer token";
 const EVENT_CHANNEL_CAPACITY: usize = 64;
@@ -60,6 +62,8 @@ pub struct AppState {
     approval_ttl: Duration,
     /// Where it is counted what each job uses.
     data_dir: Option<PathBuf>,
+    /// Finished work, when jobs start from a project.
+    results: Option<Results>,
     events_tx: broadcast::Sender<EventNotice>,
 }
 
@@ -158,6 +162,21 @@ pub struct Routes {
 pub struct ResumeResponse {
     /// Issue id.
     pub id: String,
+}
+
+/// Response for finished work that was thrown away.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiscardResponse {
+    /// Issue id.
+    pub id: String,
+}
+
+/// Optional payload of `/symphony/tasks/{id}/keep`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct KeepRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected: Option<String>,
 }
 
 /// Proof listing returned by `/symphony/proofs`.
@@ -286,6 +305,15 @@ pub enum Error {
     /// A proof was not found.
     #[error("proof not found: {0}")]
     NotFound(String),
+    /// This machine has no finished work for the issue.
+    #[error("no finished work for {0} on this machine")]
+    NoWork(String),
+    /// Finished work could not be shown, kept or thrown away.
+    #[error(transparent)]
+    Work(#[from] x0x_symphony_workspace::Error),
+    /// The thread that looked after finished work died.
+    #[error("finished work: {0}")]
+    WorkStopped(#[from] tokio::task::JoinError),
     /// A request conflicted with the current issue view.
     #[error("conflict: {0}")]
     Conflict(String),
@@ -354,6 +382,7 @@ impl AppState {
             worker_discovery: None,
             approval_ttl: DEFAULT_APPROVAL_TTL,
             data_dir: None,
+            results: None,
             events_tx,
         }
     }
@@ -395,6 +424,33 @@ impl AppState {
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.data_dir = Some(data_dir);
         self
+    }
+
+    /// Return a copy that lets the owner decide about finished work, if any is
+    /// saved.
+    #[must_use]
+    pub fn with_results(mut self, results: Option<Results>) -> Self {
+        self.results = results;
+        self
+    }
+
+    /// Ask for the finished work of `id`. The tracker is not needed for it.
+    async fn finished_work<T: Send + 'static>(
+        &self,
+        id: String,
+        ask: impl FnOnce(&Results, &IssueId) -> x0x_symphony_workspace::Result<Option<T>>
+            + Send
+            + 'static,
+    ) -> Result<T, Error> {
+        let issue_id =
+            IssueId::new(id.clone()).map_err(|error| Error::BadRequest(error.to_string()))?;
+        let Some(results) = self.results.clone() else {
+            return Err(Error::NoWork(id));
+        };
+        // It runs git, which can take a while.
+        tokio::task::spawn_blocking(move || ask(&results, &issue_id))
+            .await??
+            .ok_or(Error::NoWork(id))
     }
 
     /// A fresh allowance for a job, if one has been counted on this machine.
@@ -491,6 +547,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/symphony/tasks", get(tasks))
         .route("/symphony/tasks/{id}", get(task_detail))
         .route("/symphony/tasks/{id}/resume", post(resume_task))
+        .route("/symphony/tasks/{id}/keep", post(keep_work))
+        .route(
+            "/symphony/tasks/{id}/work",
+            get(review_work).delete(discard_work),
+        )
         .route("/symphony/status", get(status))
         .route("/symphony/workers", get(workers))
         .route("/symphony/events", get(events))
@@ -719,6 +780,50 @@ async fn resume_task(
         .map_err(|error| Error::Tracker(error.to_string()))?;
     state.notify_task_changed(issue_id.as_str());
     Ok(Json(ResumeResponse { id }))
+}
+
+/// Show the finished work of a job.
+async fn review_work(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Review>, Error> {
+    let review = state.finished_work(id, Results::review).await?;
+    Ok(Json(review))
+}
+
+/// Put the finished work of a job on a new branch.
+async fn keep_work(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Bytes,
+) -> Result<Json<Kept>, Error> {
+    // Not `Option<Json<_>>`: without a content type that would skip `expected`.
+    let request = if body.is_empty() {
+        KeepRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| Error::BadRequest(error.to_string()))?
+    };
+    let kept = state
+        .finished_work(id.clone(), move |results, issue| {
+            results.keep(issue, request.expected.as_deref())
+        })
+        .await?;
+    state.notify_task_changed(&id);
+    Ok(Json(kept))
+}
+
+/// Throw the finished work of a job away.
+async fn discard_work(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<DiscardResponse>, Error> {
+    state
+        .finished_work(id.clone(), |results, issue| {
+            Ok(results.discard(issue)?.then_some(()))
+        })
+        .await?;
+    state.notify_task_changed(&id);
+    Ok(Json(DiscardResponse { id }))
 }
 
 async fn handoff_issue(
@@ -1088,15 +1193,19 @@ pub async fn sign_approval_event(
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match self {
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::NotFound(_) | Self::NoWork(_) => StatusCode::NOT_FOUND,
+            Self::Conflict(_) | Self::Work(x0x_symphony_workspace::Error::Work(_)) => {
+                StatusCode::CONFLICT
+            }
             Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::BadRequest(_) | Self::InvalidBind { .. } | Self::NonLoopbackBind(_) => {
                 StatusCode::BAD_REQUEST
             }
-            Self::Io { .. } | Self::Tracker(_) | Self::Signing(_) => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::Io { .. }
+            | Self::Tracker(_)
+            | Self::Signing(_)
+            | Self::Work(_)
+            | Self::WorkStopped(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let body = Json(json!({ "error": self.to_string() }));
         (status, body).into_response()
@@ -1282,6 +1391,7 @@ impl From<&SignatureProvenance> for PendingApprovalProvenance {
 
 fn route_infos() -> Vec<RouteInfo> {
     [
+        ("DELETE", "/symphony/tasks/{id}/work"),
         ("GET", "/health"),
         ("GET", "/symphony/approvals/pending"),
         ("GET", "/symphony/events"),
@@ -1294,11 +1404,13 @@ fn route_infos() -> Vec<RouteInfo> {
         ("GET", "/symphony/status"),
         ("GET", "/symphony/tasks"),
         ("GET", "/symphony/tasks/{id}"),
+        ("GET", "/symphony/tasks/{id}/work"),
         ("GET", "/symphony/workers"),
         ("POST", "/symphony/approvals/{id}"),
         ("POST", "/symphony/claim/{id}"),
         ("POST", "/symphony/handoff/{id}"),
         ("POST", "/symphony/issues"),
+        ("POST", "/symphony/tasks/{id}/keep"),
         ("POST", "/symphony/tasks/{id}/resume"),
     ]
     .into_iter()

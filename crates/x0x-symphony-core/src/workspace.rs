@@ -244,6 +244,19 @@ impl WorkspaceHandle {
     }
 }
 
+/// What a job has finished, for its owner to look at.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FinishedWork {
+    /// Title of the issue.
+    pub title: String,
+    /// Who did the work.
+    pub agent: String,
+    /// What the agent said at the end.
+    pub summary: Option<String>,
+    /// Names of the files that differ from the start, relative to the workspace.
+    pub files: Vec<String>,
+}
+
 /// One workspace-root entry refused during a scan.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RefusedWorkspace {
@@ -361,6 +374,24 @@ pub trait Workspace: Send + Sync {
         Err(SymphonyError::Workspace(
             "workspace implementation does not support quarantine".into(),
         ))
+    }
+
+    /// Save finished work outside the workspace, just before it is handed over.
+    /// Nothing is saved unless the workspace started from a project.
+    ///
+    /// An error means that the workspace holds the only copy.
+    async fn save_work(&self, _handle: &WorkspaceHandle, _work: FinishedWork) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether the handoff of work that [`Workspace::save_work`] saved went
+    /// through. `None` means that this is not known, and the work stays.
+    async fn settle_work(
+        &self,
+        _handle: &WorkspaceHandle,
+        _handed_over: Option<bool>,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Destroy a workspace after a terminal state transition.

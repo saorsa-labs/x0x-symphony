@@ -151,16 +151,30 @@ impl ProofRun {
         &self.relative_dir
     }
 
+    /// Name of the agent that does the work, as the manifest gives it.
+    pub(crate) fn agent(&self) -> &str {
+        let runner = &self.runner;
+        runner.preset.as_deref().unwrap_or(&runner.runner_kind)
+    }
+
     pub(crate) fn record_hook(&mut self, phase_name: &str, status: &str) {
         self.hooks.push(format!("{phase_name}:{status}"));
     }
 
     pub(crate) fn record_failed_attempt(&self, reason: &str) -> Result<()> {
+        self.record_error("attempt-failed", reason)
+    }
+
+    pub(crate) fn record_unsaved_work(&self, reason: &str) -> Result<()> {
+        self.record_error("work-not-saved", reason)
+    }
+
+    fn record_error(&self, what: &str, reason: &str) -> Result<()> {
         let path = self.dir.join(STDERR_LOG);
         write_all(
             &mut append_file(&path)?,
             &path,
-            format!("[attempt-failed] {reason}\n").as_bytes(),
+            format!("[{what}] {reason}\n").as_bytes(),
         )
     }
 

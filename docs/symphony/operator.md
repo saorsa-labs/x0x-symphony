@@ -399,10 +399,41 @@ is only read. These stay behind, and the daemon logs all but the first:
 A secret that is committed, now or in the copied history, does come along. Use
 `history: 0` if old commits hold one.
 
-The copy has no remotes, hooks or settings from the project. Nothing is written
-back: take the work from the job's folder under `workspace.root`. A folder is
-deleted when its issue reaches a terminal state, but not when the job was paused
-at its limit.
+The copy has no remotes, hooks or settings from the project. A folder is deleted
+when its issue reaches a terminal state, but not when the job was paused at its
+limit.
+
+### Taking finished work
+
+Nothing comes back into the project by itself. When a job is handed over, the
+files it changed are saved in `results/` in the data folder of the machine that
+did it. There you decide:
+
+```text
+x0x-symphony review ISSUE     # what the agent changed, and what to know about it
+x0x-symphony keep ISSUE       # put it on a new branch of the project
+x0x-symphony discard ISSUE    # throw it away
+```
+
+`review` only reads the project. `keep` makes one commit on a new branch such as
+`job/fix-the-login-1a2b3c4d`, on top of the commit that the job started from. It
+keeps exactly what you reviewed last, and refuses if that has changed. Your
+files, index and current branch stay as they are, and nothing is pushed. To take
+it over, use git as for any other branch.
+
+- **Your uncommitted work** is not put on the branch. If the agent changed a file
+  that you had already changed, that file has both, and `review` says so.
+- **Your line-ending rules apply. Hooks and filters do not run.** Files that the
+  project keeps through a filter, such as git LFS, are left out by name, and
+  `review` says where their new contents are. Also left out are links that lead
+  out of the project, other repositories, and new files that your own git
+  settings ignore.
+- **At most 2,000 files and 200 MB.** Beyond that, or if saving fails, the job's
+  folder is kept and `review` says where it is. If it is no longer there after a
+  restart, look in `.orphaned/` next to it.
+- Work waits until you decide. If the same issue is done again, the new work
+  takes the place of the old.
+- The issue stays in `review`. Closing it is a separate step.
 
 ### What a job may use
 
@@ -654,6 +685,9 @@ x0x-symphony status                        # active claims + counts
 x0x-symphony workers                       # live worker cards
 x0x-symphony claim XSY-0001                # claim a task by id
 x0x-symphony resume XSY-0001               # let a job paused at its limit go on
+x0x-symphony review XSY-0001               # see what a finished job changed
+x0x-symphony keep XSY-0001                 # put that on a new branch of the project
+x0x-symphony discard XSY-0001              # or throw it away
 x0x-symphony handoff XSY-0001 --message "done" [--file path]
 x0x-symphony approvals list                # list network tasks awaiting consent
 x0x-symphony approvals approve XSY-0002    # approve one network-sourced task

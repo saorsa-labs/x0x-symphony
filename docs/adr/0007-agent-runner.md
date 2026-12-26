@@ -31,6 +31,10 @@ behind. The workflow file itself may come from somebody else.
 8. **Limits are per job, not per session.** Time, model calls and tokens are
    counted outside the sandbox, over all attempts, and written down before they
    are used. At a limit the job waits for its owner; it is not tried again.
+9. **Only plain files come back.** No git object that an agent made leaves its
+   copy. The daemon saves the changed files, and builds the branch itself with
+   git in the owner's project: from the commit the job started from, without
+   hooks or filters, and only after the owner has seen exactly that.
 
 ## Consequences
 

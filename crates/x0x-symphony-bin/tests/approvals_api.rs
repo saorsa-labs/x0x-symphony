@@ -12,7 +12,7 @@ use reqwest::StatusCode;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
 use x0x_symphony_bin::api::{
-    build_router, sign_approval_event, AppState, EventNotice, PendingApproval,
+    build_router, sign_approval_event, AppState, Error as ApiError, EventNotice, PendingApproval,
     PendingApprovalProvenance,
 };
 use x0x_symphony_core::{
@@ -23,6 +23,7 @@ use x0x_symphony_core::{
 use x0x_symphony_signing::{
     AgentInfo, SignResponse, SigningClient, SigningError, TrustedKeyResolver, VerifyOutcome,
 };
+use x0x_symphony_workspace::{Project, Results};
 
 /// Titles of issues that cannot be requeued, or seem not to be.
 const TRACKER_AWAY: &str = "the tracker is away";
@@ -717,6 +718,69 @@ async fn a_failed_resume_keeps_the_count() -> TestResult {
         assert_eq!(std::fs::read_dir(&jobs)?.count(), usize::from(kept));
     }
     Ok(())
+}
+
+/// The tracker does not know the job: the answer must not depend on it.
+#[tokio::test]
+async fn unknown_finished_work_is_not_found() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let project = Project::new(dir.path().join("app"), 1);
+    for results in [
+        None,
+        Some(Results::new(dir.path().join("results"), project)),
+    ] {
+        let agent = AgentId::new(OPERATOR)?;
+        let tracker = Arc::new(InMemoryTracker::new(Vec::new()));
+        let state = AppState::new(tracker, agent, API_TOKEN.to_owned(), None).with_results(results);
+        let server = spawn_server(state).await?;
+        let task = format!("{}/symphony/tasks/XSY-1", server.base_url);
+        let client = reqwest::Client::new();
+        let keep = || client.post(format!("{task}/keep"));
+        for (request, status) in [
+            (client.get(format!("{task}/work")), StatusCode::NOT_FOUND),
+            (client.delete(format!("{task}/work")), StatusCode::NOT_FOUND),
+            (keep(), StatusCode::NOT_FOUND),
+            (keep().json(&json!({})), StatusCode::NOT_FOUND),
+            (
+                keep().json(&json!({"expected": "v1"})),
+                StatusCode::NOT_FOUND,
+            ),
+            (keep().body("v1"), StatusCode::BAD_REQUEST),
+            (
+                keep().json(&json!({"expect": "v1"})),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let stranger = request.try_clone().ok_or("no copy")?.send().await?;
+            assert_eq!(stranger.status(), StatusCode::UNAUTHORIZED);
+            let answer = request.bearer_auth(API_TOKEN).send().await?;
+            assert_eq!(answer.status(), status);
+            if status == StatusCode::NOT_FOUND {
+                let answer = answer.json::<serde_json::Value>().await?;
+                assert_eq!(
+                    answer["error"],
+                    "no finished work for XSY-1 on this machine"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn work_that_must_wait_is_a_conflict() {
+    use axum::response::IntoResponse as _;
+    use x0x_symphony_workspace::Error as WorkError;
+
+    let error = ApiError::from(WorkError::Work("review it first".to_owned()));
+    assert_eq!(error.to_string(), "review it first");
+    assert_eq!(error.into_response().status(), StatusCode::CONFLICT);
+    let error = ApiError::from(WorkError::SavedWork {
+        path: "results".into(),
+        source: io::Error::other("disk"),
+    });
+    let status = error.into_response().status();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 /// Denials must leave the issue parked: only an approval resumes dispatch.

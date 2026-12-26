@@ -6,7 +6,8 @@ Daemon and CLI binaries for x0x-symphony.
   and serves a loopback-only HTTP API guarded by a bearer token in `api-token`.
 - `x0x-symphony` talks to that daemon for task, claim, handoff, status,
   workers, approvals, proofs, issue creation, config, and route inspection
-  commands. It also validates and prints workflow configuration locally.
+  commands. `review`, `keep` and `discard` show the finished work of a job, put
+  it on a new branch of your project, or throw it away. It also validates and prints workflow configuration locally.
 
 The event stream is daemon-local: API mutations and dispatch/approval events
 broadcast through in-process SSE, and all clients receive periodic heartbeat

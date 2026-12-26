@@ -6,11 +6,13 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use x0x_symphony_core::{ApprovalEvent, ApprovalVerdict, Issue, IssueDraft, WorkerCard};
+use x0x_symphony_workspace::{Kept, Review};
 
 use crate::{
     api::{
-        ClaimResponse, HandoffRequest, HandoffResponse, PendingApproval, Proof, ProofList,
-        ResumeResponse, Routes, Status, SubmitApprovalRequest, Task, Workers,
+        ClaimResponse, DiscardResponse, HandoffRequest, HandoffResponse, KeepRequest,
+        PendingApproval, Proof, ProofList, ResumeResponse, Routes, Status, SubmitApprovalRequest,
+        Task, Workers,
     },
     auth, config,
 };
@@ -272,6 +274,38 @@ impl SymphonyClient {
             .await
     }
 
+    /// Fetch the finished work of a job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn review(&self, id: &str) -> Result<Review> {
+        self.get_json(&format!("/symphony/tasks/{id}/work")).await
+    }
+
+    /// Put the finished work of a job on a new branch, if it still is `expected`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn keep(&self, id: &str, expected: Option<&str>) -> Result<Kept> {
+        let request = KeepRequest {
+            expected: expected.map(str::to_owned),
+        };
+        self.post_json(&format!("/symphony/tasks/{id}/keep"), &request)
+            .await
+    }
+
+    /// Throw the finished work of a job away.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn discard(&self, id: &str) -> Result<DiscardResponse> {
+        self.delete_json(&format!("/symphony/tasks/{id}/work"))
+            .await
+    }
+
     /// Record a handoff for an issue.
     ///
     /// # Errors
@@ -358,6 +392,24 @@ impl SymphonyClient {
         let response = self
             .http
             .post(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(|source| Error::Request {
+                url: url.clone(),
+                source,
+            })?;
+        decode_response(response, &url).await
+    }
+
+    async fn delete_json<T>(&self, path: &str) -> Result<T>
+    where
+        T: DeserializeOwned,
+    {
+        let url = self.url(path);
+        let response = self
+            .http
+            .delete(&url)
             .bearer_auth(&self.token)
             .send()
             .await

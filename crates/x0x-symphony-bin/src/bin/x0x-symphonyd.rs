@@ -82,12 +82,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         signing_client.clone(),
         local_worker_card,
     )?;
-    let worker_view_provider: Arc<dyn WorkerViewProvider> = worker_discovery.clone();
     let tracker = build_tracker(
         &workflow,
         agent_id.clone(),
         signing_client.clone(),
-        worker_view_provider,
+        worker_discovery.clone(),
     )?;
     let workspace = Arc::new(
         workspace_manager(&workflow.workspace, &data_dir)
@@ -107,7 +106,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         Orchestrator::new_with_signing(
             tracker.clone(),
             runner,
-            workspace,
+            workspace.clone(),
             Arc::new(SystemClock),
             orchestrator_config,
             trust_client,
@@ -132,6 +131,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         worker_discovery,
         approval_ttl: workflow.security.approval_ttl,
         data_dir: data_dir.clone(),
+        workspace,
     });
     let bound = bind_http(bind_addr, &data_dir).await?;
     info!(
@@ -194,6 +194,7 @@ struct AppComponents {
     worker_discovery: Arc<workers::WorkerDiscovery>,
     approval_ttl: Duration,
     data_dir: PathBuf,
+    workspace: Arc<Manager>,
 }
 
 fn build_app(components: AppComponents) -> axum::Router {
@@ -210,6 +211,7 @@ fn build_app(components: AppComponents) -> axum::Router {
     )
     .with_proofs_dir(components.proofs_dir)
     .with_data_dir(components.data_dir)
+    .with_results(components.workspace.results())
     .with_signing_client(Some(components.signing_client))
     .with_worker_discovery(Some(api_worker_discovery))
     .with_approval_ttl(components.approval_ttl);

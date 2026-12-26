@@ -146,7 +146,9 @@ pub fn workspace_manager(
     if let Some(name) = &workspace.project {
         let owner = AgentsConfig::load(data_dir)?;
         let project = owner.project(name)?;
-        config = config.with_project(Project::new(&project.folder, project.history));
+        config = config
+            .with_project(Project::new(&project.folder, project.history))
+            .with_results(data_dir.join("results"));
     }
     Manager::new(config).map_err(|error| SymphonyError::Workspace(error.to_string()))
 }
@@ -222,8 +224,9 @@ mod tests {
             };
             workspace_manager(&workspace, dir.path())
         };
-        assert!(manager(None).is_ok());
-        assert!(manager(Some("app")).is_ok());
+        let saves_work = |project| manager(project).expect("manager").results().is_some();
+        assert!(!saves_work(None));
+        assert!(saves_work(Some("app")));
         for unknown in ["other", "", app.to_str().expect("path")] {
             let error = manager(Some(unknown)).expect_err("not the owner's");
             assert!(error.to_string().contains("known: app"), "{error}");
