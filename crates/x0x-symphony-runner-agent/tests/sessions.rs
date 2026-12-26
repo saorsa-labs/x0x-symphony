@@ -376,6 +376,29 @@ done
         assert!(rig.stop().await.is_confirmed());
     }
 
+    /// The answer is not a list of models, so only the name can be reported.
+    #[tokio::test]
+    async fn a_missing_model_explains_a_failed_turn_only() {
+        let (port, _requests) = model_server("404 Not Found").await;
+        let extra = format!(
+            ", model: {{url: 'http://127.0.0.1:{port}/v1', id: gone}}, allow: ['POST /x'], env: {{URL: '{{gateway_url}}', TOKEN: '{{gateway_token}}'}}"
+        );
+        let ask = r#"curl -s -m 5 -X POST -d '{"model":"gone"}' -H "Authorization: Bearer $TOKEN" "$URL/x" > /dev/null"#;
+        let vague = r#"say '{"jsonrpc":"2.0","id":'"$id"',"error":{"code":-32603,"message":"Internal error"}}'"#;
+        let mut rig = Rig::acp(&format!("{ask}; {vague}"), &extra).await;
+        let outcome = rig.turn("go").await;
+        assert_eq!(outcome.status, TurnStatus::Failed);
+        let summary = outcome.summary.expect("summary");
+        assert!(summary.contains("the model \"gone\""), "{summary}");
+        assert!(summary.contains("Internal error"), "{summary}");
+        rig.seen(RunnerEventKind::Error, &summary).await;
+
+        let mut rig = Rig::acp(&format!("{ask}; text fine; finish end_turn"), &extra).await;
+        let outcome = rig.turn("go").await;
+        assert_eq!(outcome.status, TurnStatus::Succeeded);
+        assert_eq!(outcome.summary.as_deref(), Some("fine"));
+    }
+
     #[tokio::test]
     async fn an_agent_that_recovers_from_an_error_has_succeeded() {
         let output = ", output: {format: json, text: {where: {/t: text}, value: /v}, failed: {where: {/t: error}, value: /v}}";

@@ -74,6 +74,9 @@ A new agent needs a program and a protocol:
   replaces it with the real sign-in, which it reads for each request. If the
   model refuses the sign-in, the session ends and says so. The gateway never
   renews one.
+- **Missing model.** If the model server answers "not found", the gateway asks it
+  which models it has. If the turn then fails, the result names the missing model
+  and those on offer or, when there is no list, says what to check.
 - **Stop.** The ways out close first. Then a helper inside the sandbox kills
   everything the agent started, including detached processes, and the result says
   whether that is confirmed. An agent that attacks the helper is stopped, and
@@ -111,5 +114,5 @@ model server you name. Tested with Grok Build 1.0.116 and pi on macOS.
 
 One of them uses the Grok recipe as shipped, with the sign-in of whoever runs
 it, and only when `AGENT_TEST_OWN_SIGN_IN=yes` is set. A model name in a recipe
-can go out of date: if Grok answers "model does not exist", set `model.id` in
-`agents.yaml` to one that `grok models` lists.
+can go out of date. The result of the turn then says so, and you can set
+`model.id` in `agents.yaml` to one that is on offer.

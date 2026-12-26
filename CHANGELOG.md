@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model through pi, in a deny-by-default sandbox. The agent reaches its model
   through a gateway that adds the sign-in outside the sandbox, and a stop
   reports whether everything is gone. Agents are defined by the machine's owner
-  in `agents.yaml`; a workflow can only name one. See ADR-0007.
+  in `agents.yaml`; a workflow can only name one. When a turn fails because the
+  model does not exist, the result says so and names those on offer. See ADR-0007.
 - `x0x-symphony agents` lists the agents and local model servers on this
   machine.
 - `saorsa_sandbox::StrictPolicy` and `ConfinedChild`.
