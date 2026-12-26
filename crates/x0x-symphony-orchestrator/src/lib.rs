@@ -7,7 +7,8 @@
 //!   freshness (free, or self-owned-and-fresh);
 //! - respects a global concurrency cap and optional per-state caps;
 //! - retries failed runs with exponential backoff (base 5 s, capped) and a
-//!   max-attempts cap, moving an issue to `blocked` on exhaustion;
+//!   max-attempts cap, moving an issue to `blocked` on exhaustion, or at once
+//!   when the job reaches its owner's limit;
 //! - reconciles on startup: fresh self-owned claims resume, stale ones release;
 //! - heartbeats held claims at `claim_ttl / 4`;
 //! - shuts down gracefully on a signal: stop claiming, let in-flight runs

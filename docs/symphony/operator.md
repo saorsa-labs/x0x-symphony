@@ -401,7 +401,17 @@ A secret that is committed, now or in the copied history, does come along. Use
 
 The copy has no remotes, hooks or settings from the project. Nothing is written
 back: take the work from the job's folder under `workspace.root`. A folder is
-deleted when its issue reaches a terminal state.
+deleted when its issue reaches a terminal state, but not when the job was paused
+at its limit.
+
+### What a job may use
+
+An agent may work on one job for 60 minutes and ask its model 150 times, all
+attempts together. The owner of the machine can change that and add a limit on
+tokens with `job:` in `agents.yaml`; a workflow can only lower it. At a limit the
+job is paused with everything it has done. Let it use as much again with
+`x0x-symphony resume ISSUE`. See the
+[agent runner's notes](../../crates/x0x-symphony-runner-agent/README.md#what-one-job-may-use).
 
 Minimal x0x CRDT tracker/signing configuration:
 
@@ -643,6 +653,7 @@ x0x-symphony tasks --id XSY-0001           # show one task in detail
 x0x-symphony status                        # active claims + counts
 x0x-symphony workers                       # live worker cards
 x0x-symphony claim XSY-0001                # claim a task by id
+x0x-symphony resume XSY-0001               # let a job paused at its limit go on
 x0x-symphony handoff XSY-0001 --message "done" [--file path]
 x0x-symphony approvals list                # list network tasks awaiting consent
 x0x-symphony approvals approve XSY-0002    # approve one network-sourced task

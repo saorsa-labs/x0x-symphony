@@ -1,8 +1,9 @@
 //! Startup orphan-workspace sweep.
 //!
 //! The sweep is deliberately conservative: live self-owned claim workspaces and
-//! non-terminal issue workspaces are preserved, while terminal or tracker-missing
-//! issue workspaces are moved into the workspace manager's quarantine tree.
+//! the workspaces of blocked and other unfinished issues are preserved, while
+//! terminal or tracker-missing issue workspaces are moved into the workspace
+//! manager's quarantine tree.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -96,8 +97,8 @@ where
     /// Sweep orphaned workspace directories once at daemon startup.
     ///
     /// A workspace is preserved when it belongs to a fresh self-owned claim or
-    /// to a known issue whose state is not terminal for orphan-cleanup purposes.
-    /// Tracker-missing issues and terminal issue states are quarantined via the
+    /// to a known issue that is blocked or whose state is not terminal.
+    /// Tracker-missing issues and other terminal states are quarantined via the
     /// workspace implementation. Refused entries are counted and logged but do
     /// not abort the sweep.
     ///
@@ -204,9 +205,12 @@ where
         Ok(names)
     }
 
+    /// A blocked issue may be reopened and go on from its workspace, for example
+    /// after its owner raised a limit. So that one stays even if `blocked` is
+    /// terminal: dispatch has already removed the workspaces nobody needs then.
     fn preserve_orphan_issue(&self, issue: &Issue) -> bool {
-        issue.state.as_str() != "blocked"
-            && !self
+        issue.state.as_str() == "blocked"
+            || !self
                 .config
                 .terminal_states
                 .iter()

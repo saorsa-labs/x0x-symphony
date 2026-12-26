@@ -24,6 +24,9 @@ use x0x_symphony_signing::{
     AgentInfo, SignResponse, SigningClient, SigningError, TrustedKeyResolver, VerifyOutcome,
 };
 
+/// Titles of issues that cannot be requeued, or seem not to be.
+const TRACKER_AWAY: &str = "the tracker is away";
+const REPLY_LOST: &str = "the reply is lost";
 const API_TOKEN: &str = "secret-token";
 const OPERATOR: &str = "operator";
 const CREATED_AT: &str = "2026-07-03T00:00:00Z";
@@ -216,9 +219,16 @@ impl Tracker for InMemoryTracker {
                 "issue {issue_id} is not blocked"
             )));
         }
+        let trouble = issue.title.clone();
+        if trouble == TRACKER_AWAY {
+            return Err(SymphonyError::Unavailable(trouble));
+        }
         issue.state = IssueState::new("todo")?;
         issue.extra.remove("blocked_reason");
         drop(issues);
+        if trouble == REPLY_LOST {
+            return Err(SymphonyError::Unavailable(trouble));
+        }
         self.requeues
             .lock()
             .map_err(tracker_lock_error)?
@@ -626,6 +636,86 @@ async fn post_approve_requeues_blocked_awaiting_issue() -> TestResult {
         return Err(test_error("issue should remain in tracker").into());
     };
     assert_eq!(issue.state.as_str(), "todo");
+    Ok(())
+}
+
+/// A paused job goes on only with a fresh allowance, and only a paused one.
+#[tokio::test]
+async fn resume_renews_a_paused_job() -> TestResult {
+    let (paused, elsewhere, running) = ("XSY-PAUSED", "XSY-ELSEWHERE", "XSY-RUNNING");
+    let blocked = |id| blocked_awaiting_issue(id, "At its limit", "network-signer");
+    let tracker = Arc::new(InMemoryTracker::new(vec![
+        blocked(paused)?,
+        blocked(elsewhere)?,
+        network_issue(running, "Busy", "in_progress", "network-signer")?,
+    ]));
+    let data = tempfile::tempdir()?;
+    let jobs = data.path().join("jobs");
+    std::fs::create_dir(&jobs)?;
+    for id in [paused, running] {
+        let name = format!("{}.json", sha256_hex(id.as_bytes()));
+        std::fs::write(jobs.join(name), "{}")?;
+    }
+    let counted = || std::fs::read_dir(&jobs).map(Iterator::count);
+    let state = AppState::new(
+        tracker.clone(),
+        AgentId::new("agent-local")?,
+        API_TOKEN.to_owned(),
+        None,
+    )
+    .with_data_dir(data.path().to_owned());
+    let server = spawn_server(state).await?;
+    let client = reqwest::Client::new();
+    let resume = |id: &str| {
+        client
+            .post(format!("{}/symphony/tasks/{id}/resume", server.base_url))
+            .bearer_auth(API_TOKEN)
+            .send()
+    };
+
+    for (id, status) in [
+        ("XSY-UNKNOWN", StatusCode::NOT_FOUND),
+        (elsewhere, StatusCode::CONFLICT),
+        (running, StatusCode::CONFLICT),
+    ] {
+        assert_eq!(resume(id).await?.status(), status, "{id}");
+    }
+    assert!(tracker.requeued()?.is_empty());
+    assert_eq!(counted()?, 2);
+
+    assert_eq!(resume(paused).await?.status(), StatusCode::OK);
+    assert_eq!(tracker.requeued()?, vec![IssueId::new(paused)?]);
+    assert_eq!(counted()?, 1, "only the paused job counts from nothing");
+    Ok(())
+}
+
+/// The old count comes back only if the job really does not go on.
+#[tokio::test]
+async fn a_failed_resume_keeps_the_count() -> TestResult {
+    for (title, kept) in [(TRACKER_AWAY, true), (REPLY_LOST, false)] {
+        let issue = blocked_awaiting_issue("XSY-PAUSED", title, "network-signer")?;
+        let tracker = Arc::new(InMemoryTracker::new(vec![issue]));
+        let data = tempfile::tempdir()?;
+        let jobs = data.path().join("jobs");
+        std::fs::create_dir(&jobs)?;
+        let count = jobs.join(format!("{}.json", sha256_hex(b"XSY-PAUSED")));
+        std::fs::write(&count, "{}")?;
+        let agent = AgentId::new(OPERATOR)?;
+        let state = AppState::new(tracker, agent, API_TOKEN.to_owned(), None)
+            .with_data_dir(data.path().to_owned());
+        let server = spawn_server(state).await?;
+        let answer = reqwest::Client::new()
+            .post(format!(
+                "{}/symphony/tasks/XSY-PAUSED/resume",
+                server.base_url
+            ))
+            .bearer_auth(API_TOKEN)
+            .send()
+            .await?;
+        assert_eq!(answer.status().is_success(), !kept, "{title}");
+        assert_eq!(count.exists(), kept, "{title}");
+        assert_eq!(std::fs::read_dir(&jobs)?.count(), usize::from(kept));
+    }
     Ok(())
 }
 

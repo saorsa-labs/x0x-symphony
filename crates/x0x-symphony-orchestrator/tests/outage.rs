@@ -177,6 +177,8 @@ struct TroubledRunner {
     /// to this state.
     taken_over: Option<(AgentId, &'static str)>,
     turns: Mutex<Vec<String>>,
+    /// Issues whose work was handed over.
+    done: Mutex<Vec<String>>,
 }
 
 impl TroubledRunner {
@@ -187,7 +189,15 @@ impl TroubledRunner {
             result: TurnStatus::Succeeded,
             taken_over: None,
             turns: Mutex::default(),
+            done: Mutex::default(),
         }
+    }
+
+    fn done(&self) -> Vec<String> {
+        self.done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     fn turns(&self) -> Vec<String> {
@@ -248,6 +258,10 @@ impl Runner for TroubledRunner {
     }
     async fn stop_session(&self, _: SessionHandle) -> CoreResult<UsageReport> {
         Ok(UsageReport::new())
+    }
+    async fn job_done(&self, issue: &IssueId) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        done.push(issue.to_string());
     }
 }
 
@@ -371,6 +385,7 @@ async fn a_change_whose_answer_was_lost_is_not_made_twice() -> TestResult {
     .await;
     assert_eq!(tracker.state_of("XSY-1"), "review");
     assert_eq!(tracker.state().handoffs, 2);
+    assert_eq!(runner.done()[0], "XSY-1");
     assert!(
         !dir.path().join("work/XSY-1").exists(),
         "it was handed over"
@@ -393,6 +408,7 @@ async fn work_on_an_issue_that_someone_else_took_over_is_kept_here() -> TestResu
         .await;
         assert_eq!(tracker.state_of("XSY-1"), to);
         assert_eq!(tracker.state().handoffs, 1);
+        assert!(!runner.done().contains(&"XSY-1".to_owned()));
         assert!(dir.path().join("work/XSY-1/work.txt").exists());
     }
     Ok(())

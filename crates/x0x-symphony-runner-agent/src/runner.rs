@@ -19,8 +19,9 @@ use tokio::{
     task::AbortHandle,
 };
 use x0x_symphony_core::{
-    CheckOutcome, EventStream, Prompt, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind,
-    SessionContext, SessionHandle, SessionId, SymphonyError, TurnOutcome, TurnStatus, UsageReport,
+    CheckOutcome, EventStream, IssueId, Prompt, Runner, RunnerCapabilities, RunnerEvent,
+    RunnerEventKind, SessionContext, SessionHandle, SessionId, SymphonyError, TurnOutcome,
+    TurnStatus, UsageReport,
 };
 use x0x_symphony_runner_shell::{
     events::{BoundedEventQueue, SharedReceiverStream},
@@ -32,6 +33,7 @@ use crate::{
     config::{AgentSpec, AgentsConfig},
     permission::{AllowedKinds, Decider},
     session::{check_ready, Record, Session},
+    terms::{jobs_folder, Meter},
     Error, Result,
 };
 
@@ -43,6 +45,8 @@ pub struct AgentRunner {
     name: String,
     agent: Arc<AgentSpec>,
     tool_folders: Vec<PathBuf>,
+    /// Where it is written down what each job has used.
+    jobs: PathBuf,
     decider: Arc<dyn Decider>,
     capabilities: RunnerCapabilities,
     sessions: Mutex<BTreeMap<SessionId, Arc<Entry>>>,
@@ -63,20 +67,31 @@ struct Entry {
 }
 
 impl AgentRunner {
-    /// Runner for the agent that a workflow's `runner:` block names.
+    /// Runner for the agent that a workflow's `runner:` block names. What jobs
+    /// use is counted in the owner's `data_dir`.
     ///
     /// # Errors
     ///
     /// Returns an error when the agent is unknown or the workflow asks for
     /// more than the owner allows.
-    pub fn for_workflow(config: &AgentsConfig, runner: &serde_json::Value) -> Result<Self> {
+    pub fn for_workflow(
+        config: &AgentsConfig,
+        runner: &serde_json::Value,
+        data_dir: &Path,
+    ) -> Result<Self> {
         let (name, agent) = config.for_workflow(runner)?;
-        Ok(Self::new(name, agent, config.tool_folders.clone()))
+        let tool_folders = config.tool_folders.clone();
+        Ok(Self::new(name, agent, tool_folders, data_dir))
     }
 
     /// Runner for one agent.
     #[must_use]
-    pub fn new(name: String, agent: AgentSpec, tool_folders: Vec<PathBuf>) -> Self {
+    pub fn new(
+        name: String,
+        agent: AgentSpec,
+        tool_folders: Vec<PathBuf>,
+        data_dir: &Path,
+    ) -> Self {
         let mut capabilities = RunnerCapabilities::new("agent")
             .with_label(name.clone())
             .with_preset(name.clone())
@@ -87,6 +102,7 @@ impl AgentRunner {
             decider: Arc::new(AllowedKinds(agent.permissions.clone())),
             agent: Arc::new(agent),
             tool_folders,
+            jobs: jobs_folder(data_dir),
             capabilities,
             sessions: Mutex::default(),
             next: AtomicU64::new(1),
@@ -160,7 +176,10 @@ impl AgentRunner {
         let mut usage = end.usage;
         usage.duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         *lock(&entry.usage) = usage.clone();
-        if matches!(end.status, TurnStatus::Failed | TurnStatus::TimedOut) {
+        if matches!(
+            end.status,
+            TurnStatus::Failed | TurnStatus::TimedOut | TurnStatus::LimitReached
+        ) {
             // Only errors are saved with the proof, and the owner needs the reason.
             entry
                 .record
@@ -208,12 +227,15 @@ impl Runner for AgentRunner {
         let (queue, receiver) =
             BoundedEventQueue::new(EVENTS_KEPT, EVENTS_WARNING, EventOverflowPolicy::DropOldest);
         let record = Record(queue);
+        let meter = Meter::open(&self.jobs, ctx.issue.id.as_str(), self.agent.job)
+            .map_err(SymphonyError::from)?;
         let session = Session::start(
             &self.name,
             Arc::clone(&self.agent),
             &self.tool_folders,
             &ctx.workspace_path,
             record.clone(),
+            meter,
         )
         .await
         .map_err(SymphonyError::from)?;
@@ -269,6 +291,10 @@ impl Runner for AgentRunner {
             .await
             .map(Some)
             .map_err(SymphonyError::from)
+    }
+
+    async fn job_done(&self, issue: &IssueId) {
+        Meter::forget(&self.jobs, issue.as_str());
     }
 
     async fn stop_session(&self, sess: SessionHandle) -> x0x_symphony_core::Result<UsageReport> {

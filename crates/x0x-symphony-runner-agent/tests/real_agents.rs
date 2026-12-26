@@ -76,9 +76,11 @@ async fn run(
     config: &AgentsConfig,
     prompt: &str,
 ) -> Option<(TurnOutcome, tempfile::TempDir)> {
+    let data = tempfile::tempdir().expect("data folder");
     let runner = AgentRunner::for_workflow(
         config,
         &json!({"kind": "agent", "agent": agent, "turn_timeout_ms": 240_000}),
+        data.path(),
     )
     .expect("runner");
     match runner.check_ready() {
@@ -218,9 +220,9 @@ async fn grok_works_with_your_own_sign_in() {
     assert!(file.is_file(), "no Grok sign-in here");
 
     // Says only whether the sign-in could be opened, never what is in it.
-    let runner = AgentRunner::for_workflow(&config, &json!({"kind": "agent", "agent": "grok"}))
-        .expect("runner");
     let workspace = tempfile::tempdir().expect("tempdir");
+    let workflow = json!({"kind": "agent", "agent": "grok"});
+    let runner = AgentRunner::for_workflow(&config, &workflow, workspace.path()).expect("runner");
     let look = r#"if : < "$1"; then echo readable; else echo refused; fi 2>/dev/null > look.txt"#;
     let command = ["/bin/sh", "-c", look, "sh", file.to_str().expect("path")].map(str::to_owned);
     runner

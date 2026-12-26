@@ -9,8 +9,8 @@ use x0x_symphony_core::{ApprovalEvent, ApprovalVerdict, Issue, IssueDraft, Worke
 
 use crate::{
     api::{
-        ClaimResponse, HandoffRequest, HandoffResponse, PendingApproval, Proof, ProofList, Routes,
-        Status, SubmitApprovalRequest, Task, Workers,
+        ClaimResponse, HandoffRequest, HandoffResponse, PendingApproval, Proof, ProofList,
+        ResumeResponse, Routes, Status, SubmitApprovalRequest, Task, Workers,
     },
     auth, config,
 };
@@ -260,6 +260,16 @@ impl SymphonyClient {
     /// Returns [`enum@Error`] for transport, status, or decoding failures.
     pub async fn claim(&self, id: &str) -> Result<ClaimResponse> {
         self.post_empty_json(&format!("/symphony/claim/{id}")).await
+    }
+
+    /// Let a job that stopped at its limit use as much again, and go on.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn resume(&self, id: &str) -> Result<ResumeResponse> {
+        self.post_empty_json(&format!("/symphony/tasks/{id}/resume"))
+            .await
     }
 
     /// Record a handoff for an issue.

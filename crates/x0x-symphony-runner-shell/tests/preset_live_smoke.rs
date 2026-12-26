@@ -253,17 +253,21 @@ async fn pinned_presets_start_under_production_shell_runner(
             TurnStatus::TimedOut => {
                 eprintln!("PASS {name} (shell runner): argv accepted, turn timed out");
             }
-            TurnStatus::Failed | TurnStatus::Cancelled => match classify_failure_output(&output) {
-                ExitClass::KnownRuntimeFailure => {
-                    eprintln!("PASS {name} (shell runner): known runtime failure, argv accepted");
+            TurnStatus::Failed | TurnStatus::Cancelled | TurnStatus::LimitReached => {
+                match classify_failure_output(&output) {
+                    ExitClass::KnownRuntimeFailure => {
+                        eprintln!(
+                            "PASS {name} (shell runner): known runtime failure, argv accepted"
+                        );
+                    }
+                    class @ (ExitClass::ArgvRejected | ExitClass::Unknown) => {
+                        return Err(format!(
+                            "{name} preset failed under ShellRunner ({class:?}): {output}",
+                        )
+                        .into());
+                    }
                 }
-                class @ (ExitClass::ArgvRejected | ExitClass::Unknown) => {
-                    return Err(format!(
-                        "{name} preset failed under ShellRunner ({class:?}): {output}",
-                    )
-                    .into());
-                }
-            },
+            }
         }
     }
     Ok(())

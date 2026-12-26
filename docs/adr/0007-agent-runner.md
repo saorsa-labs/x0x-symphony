@@ -28,12 +28,17 @@ behind. The workflow file itself may come from somebody else.
    sandbox. Hooks run outside it, so they need the owner's consent.
 7. **Two protocols.** The Agent Client Protocol for agents that speak it, and
    one command per turn for the rest.
+8. **Limits are per job, not per session.** Time, model calls and tokens are
+   counted outside the sandbox, over all attempts, and written down before they
+   are used. At a limit the job waits for its owner; it is not tried again.
 
 ## Consequences
 
 - Adding an agent that speaks either protocol takes configuration, not code.
 - Only macOS is supported until the Linux and Windows backends can give the same
   guarantees.
+- `TurnStatus` gains `LimitReached`. The issue is blocked as `awaiting_approval`,
+  the one reason that task lists can reopen and older members can read.
 - `RunnerEventKind` gains `Activity` and `Stopped`. Proof folders gain
   `activity.jsonl` when a runner reports them.
 - Seatbelt is run through `sandbox-exec`, which Apple has deprecated. ADR-0006

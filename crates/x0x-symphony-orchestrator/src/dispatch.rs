@@ -143,7 +143,8 @@ impl<T, R, W> Drop for HeldClaim<'_, T, R, W> {
 pub enum Resolution {
     /// The runner succeeded and the issue was handed off to `review`.
     Completed,
-    /// The retry budget was exhausted and the issue was moved to `blocked`.
+    /// The issue was moved to `blocked`: its retries ran out, the job reached
+    /// its owner's limit, a hook failed, or the dispatch gate refused it.
     Blocked,
     /// The claim was released and the issue awaits a signed approval before
     /// re-dispatch.
@@ -263,6 +264,13 @@ impl<R: Runner> RunTurnExt for R {
 fn failed_attempt(issue: &Issue, proof: &ProofRun, error: &Error) -> Result<AttemptOutcome> {
     warn!(issue_id = issue.id.as_str(), %error, "the runner could not run this issue");
     let reason = error.to_string();
+    if matches!(error, Error::Core(SymphonyError::LimitReached(_))) {
+        // `stop_at_limit` records the reason.
+        return Ok(AttemptOutcome::Completed(CompletedTurn {
+            status: TurnStatus::LimitReached,
+            summary: Some(reason),
+        }));
+    }
     proof.record_failed_attempt(&reason)?;
     Ok(AttemptOutcome::Completed(CompletedTurn {
         status: TurnStatus::Failed,
@@ -276,6 +284,22 @@ fn was_handed_off_by(issue: &Issue, claim: &Claim) -> bool {
     let handoff = issue.handoff.as_ref();
     let signer = handoff.and_then(|handoff| handoff.signer_agent_id.as_deref());
     issue.claim.is_none() && issue.state.as_str() == "review" && signer == Some(claim.by.as_str())
+}
+
+/// Tells the owner why a job stopped at its limit and what is left of it.
+/// `changed` is `None` when the number of changed files is not known.
+fn paused_text(summary: Option<&str>, changed: Option<usize>) -> String {
+    let summary = summary
+        .map(|summary| summary.trim().trim_end_matches('.'))
+        .filter(|summary| !summary.is_empty())
+        .unwrap_or("the job has used up what its owner allows");
+    let kept = match changed {
+        None => "The copy is kept.".to_owned(),
+        Some(0) => "No files changed; the copy is kept.".to_owned(),
+        Some(1) => "1 file changed; the copy is kept.".to_owned(),
+        Some(count) => format!("{count} files changed; the copy is kept."),
+    };
+    format!("Paused: {summary}. {kept}")
 }
 
 fn describe_hook_outcome(outcome: &HookOutcome) -> String {
@@ -313,6 +337,7 @@ fn turn_exit_code(status: &TurnStatus, summary: Option<&str>) -> i32 {
                 .filter(|code| *code != 0)
                 .unwrap_or(1)
         }
+        TurnStatus::LimitReached => 1,
     }
 }
 
@@ -369,6 +394,19 @@ async fn changed_files(runner: &impl Runner, workspace: &WorkspaceHandle) -> Res
                 "git could not list the changed files; handoff files_changed left empty"
             );
             Ok(Vec::new())
+        }
+    }
+}
+
+/// How many files a stopped job changed, if that is known. Without the commit
+/// the job started from, new files would be missed.
+async fn count_changed_files(runner: &impl Runner, workspace: &WorkspaceHandle) -> Option<usize> {
+    workspace.start_commit.as_ref()?;
+    match changed_files(runner, workspace).await {
+        Ok(files) => Some(files.len()),
+        Err(error) => {
+            warn!(%error, "the changed files could not be counted safely");
+            None
         }
     }
 }
@@ -607,9 +645,11 @@ where
     /// as long as the run is in flight, so a run that outlasts the TTL keeps its
     /// claim fresh. On success the issue is handed off to `review`; on exhaustion
     /// it is moved to `blocked`; on shutdown the run is cancelled and the claim
-    /// released with `shutdown`. Workspaces are destroyed only when the state
-    /// reached by the dispatch transition is configured as terminal; retry and
-    /// shutdown releases preserve the workspace for resumption.
+    /// released with `shutdown`. A job that reached its owner's limit is moved to
+    /// `blocked` without a retry. Workspaces are destroyed only when the state
+    /// reached by the dispatch transition is configured as terminal; retries,
+    /// shutdown releases and reached limits preserve the workspace for
+    /// resumption.
     ///
     /// # Ownership contract
     ///
@@ -714,17 +754,15 @@ where
                 TurnStatus::Succeeded => {
                     let handoff = self.build_success_handoff(&proof, attempts, &outcome, checks);
                     guard.cancel_heartbeat();
-                    let ended = self
-                        .end_claim(claim, || self.tracker.handoff(claim, handoff.clone()))
-                        .await?;
-                    if ended.is_some_and(|issue| !was_handed_off_by(&issue, claim)) {
-                        proof.finish(exit_code, self.clock.now())?;
-                        return Ok(Resolution::ClaimLost);
-                    }
-                    self.cleanup_if_terminal(claim, &handle, "review", &mut proof)
+                    let resolution = self.hand_over(claim, &handle, handoff, &mut proof).await?;
+                    proof.finish(exit_code, self.clock.now())?;
+                    return Ok(resolution);
+                }
+                TurnStatus::LimitReached => {
+                    self.stop_at_limit(&mut guard, claim, &handle, &outcome, &proof)
                         .await?;
                     proof.finish(exit_code, self.clock.now())?;
-                    return Ok(Resolution::Completed);
+                    return Ok(Resolution::Blocked);
                 }
                 TurnStatus::Failed | TurnStatus::TimedOut | TurnStatus::Cancelled
                     if attempts >= max_attempts =>
@@ -748,6 +786,47 @@ where
                 }
             }
         }
+    }
+
+    /// Hand finished work over, unless the claim ended in the meantime.
+    async fn hand_over(
+        &self,
+        claim: &Claim,
+        handle: &WorkspaceHandle,
+        handoff: Handoff,
+        proof: &mut ProofRun,
+    ) -> Result<Resolution> {
+        let ended = self
+            .end_claim(claim, || self.tracker.handoff(claim, handoff.clone()))
+            .await?;
+        if ended.is_some_and(|issue| !was_handed_off_by(&issue, claim)) {
+            return Ok(Resolution::ClaimLost);
+        }
+        self.runner.job_done(&handle.issue_id).await;
+        self.cleanup_if_terminal(claim, handle, "review", proof)
+            .await?;
+        Ok(Resolution::Completed)
+    }
+
+    /// Block a job that used up what its owner allows. Its workspace is kept
+    /// even if `blocked` is terminal, so that the owner can allow more and the
+    /// job can go on from there.
+    async fn stop_at_limit(
+        &self,
+        guard: &mut HeldClaim<'_, T, R, W>,
+        claim: &Claim,
+        handle: &WorkspaceHandle,
+        outcome: &CompletedTurn,
+        proof: &ProofRun,
+    ) -> Result<()> {
+        let changed = count_changed_files(self.runner.as_ref(), handle).await;
+        let detail = paused_text(outcome.summary.as_deref(), changed);
+        proof.record_failed_attempt(&detail)?;
+        guard.cancel_heartbeat();
+        // It waits for its owner's yes, and this is the reason that lists can
+        // reopen. A code of its own would be unreadable for older members.
+        self.block(claim, ReleaseReasonCode::AwaitingApproval, detail)
+            .await
     }
 
     async fn dispatch_gate_resolution(
@@ -1500,6 +1579,14 @@ where
             Ok(()) => CompletedTurn {
                 status: outcome.status,
                 summary: outcome.summary,
+            },
+            // Another try cannot help, but the owner has to know.
+            Err(error) if outcome.status == TurnStatus::LimitReached => CompletedTurn {
+                status: outcome.status,
+                summary: Some(match outcome.summary {
+                    Some(summary) => format!("{}. {error}", summary.trim_end_matches('.')),
+                    None => error,
+                }),
             },
             // Work that may still be going on has not succeeded.
             Err(error) => CompletedTurn {

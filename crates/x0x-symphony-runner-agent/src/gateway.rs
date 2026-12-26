@@ -4,22 +4,27 @@
 use std::{collections::BTreeSet, convert::Infallible, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, Limited, StreamBody};
 use hyper::{
     body::{Frame, Incoming},
     header::{self, HeaderMap, HeaderName, HeaderValue},
     service::service_fn,
-    Request, Response, StatusCode,
+    Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::{sync::watch, time::timeout};
+use tokio::{
+    sync::{watch, OwnedSemaphorePermit},
+    time::timeout,
+};
 
 use crate::{
     config::{is_loopback, is_plain_path, ModelSpec},
     credential::{Secret, SignIn},
     discover::read_models,
     door::{new_token, same_token, Door},
+    terms::Meter,
+    usage::{ask_for_usage, asked_model, UsageScan},
     Error, Result,
 };
 
@@ -37,6 +42,9 @@ const SILENCE_LIMIT: Duration = Duration::from_mins(15);
 
 type Body = UnsyncBoxBody<Bytes, reqwest::Error>;
 
+/// Told the name of a model that the agent asked for and may not use.
+pub(crate) type OnRefusedModel = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub(crate) struct Gateway {
     pub(crate) door: Door,
     pub(crate) token: String,
@@ -53,10 +61,32 @@ struct Rules {
     model: String,
     allow: BTreeSet<String>,
     forward_headers: BTreeSet<String>,
+    also: BTreeSet<String>,
     sign_in: SignIn,
     client: reqwest::Client,
     sign_in_problem: watch::Sender<Option<String>>,
     model_problem: watch::Sender<Option<String>>,
+    meter: Arc<Meter>,
+    refused_model: OnRefusedModel,
+}
+
+/// Counts the tokens of one request, however it ends. An agent can hang up at
+/// any time, also before the answer begins.
+struct Count {
+    meter: Arc<Meter>,
+    scan: Option<UsageScan>,
+    /// Whether the model may have worked on it.
+    sent: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Count {
+    fn drop(&mut self) {
+        if self.sent {
+            let tokens = self.scan.as_ref().and_then(UsageScan::total);
+            self.meter.answered(tokens);
+        }
+    }
 }
 
 impl Gateway {
@@ -64,6 +94,8 @@ impl Gateway {
         model: &ModelSpec,
         allow: &BTreeSet<String>,
         forward_headers: &BTreeSet<String>,
+        meter: Arc<Meter>,
+        refused_model: OnRefusedModel,
     ) -> Result<Self> {
         let url = reqwest::Url::parse(&model.url)
             .map_err(|error| Error::config("model.url", error.to_string()))?;
@@ -81,6 +113,7 @@ impl Gateway {
             token: token.clone(),
             upstream: model.url.trim_end_matches('/').to_owned(),
             model: model.id.clone(),
+            also: model.also.clone(),
             allow: allow.clone(),
             forward_headers: forward_headers
                 .iter()
@@ -90,6 +123,8 @@ impl Gateway {
             client: client.build()?,
             sign_in_problem: sign_in_problem.clone(),
             model_problem: model_problem.clone(),
+            meter,
+            refused_model,
         });
         let door = Door::open(move |stream| {
             let rules = Arc::clone(&rules);
@@ -158,6 +193,21 @@ impl Rules {
         secret: Option<Secret>,
     ) -> Response<Body> {
         let method = request.method().clone();
+        // Reading a list costs nothing and names no model. Anything else is
+        // counted before its body is read, so that refused requests count too
+        // and few of them are in memory at once.
+        let mut count = None;
+        if method != Method::GET {
+            count = match self.meter.ask().await {
+                Ok(permit) => Some(Count {
+                    meter: Arc::clone(&self.meter),
+                    scan: None,
+                    sent: false,
+                    _permit: permit,
+                }),
+                Err(why) => return refusal(StatusCode::TOO_MANY_REQUESTS, &why),
+            };
+        }
         let headers = self.headers_to_forward(request.headers());
         let body = Limited::new(request.into_body(), LARGEST_REQUEST).collect();
         let Ok(Ok(body)) = timeout(REQUEST_LIMIT, body).await else {
@@ -166,23 +216,42 @@ impl Rules {
                 "the request is too large, too slow or was cut off",
             );
         };
-        let body = body.to_bytes();
+        let mut body = body.to_bytes();
+        let mut for_owners_model = false;
+        if let Some(count) = &mut count {
+            for_owners_model = match self.check_model(&body) {
+                Ok(model) => model == self.model,
+                Err(refused) => return refused,
+            };
+            // Other APIs always say what an answer used, or refuse this field.
+            if self.meter.needs_tokens() && path.ends_with("/completions") {
+                body = ask_for_usage(&body).map_or(body, Bytes::from);
+            }
+            count.sent = true;
+        }
         let mut upstream = self
             .client
             .request(method, format!("{}{path}", self.upstream))
             .headers(headers)
-            .body(body.clone());
+            .body(body);
         if let Some(secret) = &secret {
             upstream = upstream.bearer_auth(secret.reveal());
         }
         let answer = match upstream.send().await {
             Ok(answer) => answer,
             Err(error) => {
+                // Any other failure can come after the model has begun.
+                if error.is_connect() {
+                    not_answered(&mut count);
+                }
                 tracing::warn!(error = %error.without_url(), "model gateway could not reach the model");
                 return refusal(StatusCode::BAD_GATEWAY, "the model did not answer");
             }
         };
         let status = answer.status();
+        if !status.is_success() {
+            not_answered(&mut count);
+        }
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
             self.report(&self.sign_in.renew_hint());
             return refusal(status, "the model refused the sign-in");
@@ -193,7 +262,7 @@ impl Rules {
             // Before the agent hears of it, so that the owner learns the reason
             // even if the agent gives up at once.
             if let Some(missing) = self
-                .missing_model(status, &text, &body, secret.as_ref())
+                .missing_model(status, &text, for_owners_model, secret.as_ref())
                 .await
             {
                 self.model_problem.send_replace(Some(missing));
@@ -204,14 +273,22 @@ impl Rules {
             }
             return response;
         }
-        if self.model_problem.borrow().is_some() && self.asks_for_model(&body) {
+        if self.model_problem.borrow().is_some() && for_owners_model {
             self.model_problem.send_replace(None);
         }
         let mut response = Response::builder().status(status);
         if let Some(headers) = response.headers_mut() {
             copy_answer_headers(answer.headers(), headers);
         }
-        let body = StreamBody::new(answer.bytes_stream().map_ok(Frame::data));
+        let streamed = answer
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|kind| kind.to_str().ok())
+            .is_some_and(|kind| kind.to_ascii_lowercase().starts_with("text/event-stream"));
+        if let Some(count) = &mut count {
+            count.scan = Some(UsageScan::new(streamed));
+        }
+        let body = StreamBody::new(counted(answer.bytes_stream(), count).map_ok(Frame::data));
         response.body(body.boxed_unsync()).unwrap_or_else(|_error| {
             refusal(StatusCode::BAD_GATEWAY, "the model's answer was malformed")
         })
@@ -248,10 +325,25 @@ impl Rules {
         self.sign_in_problem.send_replace(Some(problem.to_owned()));
     }
 
-    /// Whether a request is for the owner's model. An agent can name another.
-    fn asks_for_model(&self, request: &[u8]) -> bool {
-        serde_json::from_slice::<serde_json::Value>(request)
-            .is_ok_and(|request| request["model"] == self.model)
+    /// Hold the agent to the models that the owner allows. Returns the one it
+    /// asks for.
+    // The refusal is what the caller needs, and it is not kept.
+    #[allow(clippy::result_large_err)]
+    fn check_model(&self, request: &[u8]) -> std::result::Result<String, Response<Body>> {
+        let Some(model) = asked_model(request) else {
+            return Err(refusal(
+                StatusCode::BAD_REQUEST,
+                "the request has to be JSON and name one model, once",
+            ));
+        };
+        if model == self.model || self.also.contains(&model) {
+            return Ok(model);
+        }
+        (self.refused_model)(&model);
+        Err(refusal(
+            StatusCode::FORBIDDEN,
+            &format!("the owner allows only the model \"{}\"", self.model),
+        ))
     }
 
     /// What to tell the owner if this error means that their model does not
@@ -261,14 +353,14 @@ impl Rules {
         &self,
         status: StatusCode,
         error: &str,
-        request: &[u8],
+        for_owners_model: bool,
         secret: Option<&Secret>,
     ) -> Option<String> {
         let model = &self.model;
         let not_found = status == StatusCode::NOT_FOUND;
         // Some servers say 400, but that has many other reasons.
         let named = status == StatusCode::BAD_REQUEST && error.contains(model);
-        if !(not_found || named) || !self.asks_for_model(request) {
+        if !(not_found || named) || !for_owners_model {
             return None;
         }
         let mut ask = self.client.get(format!("{}/models", self.upstream));
@@ -290,6 +382,28 @@ impl Rules {
         };
         Some(hide(text, secret))
     }
+}
+
+/// The model refused the request or was never reached, so it used nothing.
+fn not_answered(count: &mut Option<Count>) {
+    if let Some(count) = count {
+        count.sent = false;
+    }
+}
+
+/// Pass an answer on unchanged. The count ends before the agent sees the end.
+fn counted<E>(
+    answer: impl Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    count: Option<Count>,
+) -> impl Stream<Item = std::result::Result<Bytes, E>> {
+    stream::unfold((answer, count), |(mut answer, mut count)| async move {
+        let part = answer.next().await?;
+        let scan = count.as_mut().and_then(|count| count.scan.as_mut());
+        if let (Some(scan), Ok(part)) = (scan, &part) {
+            scan.push(part);
+        }
+        Some((part, (answer, count)))
+    })
 }
 
 fn never_forwarded(name: &HeaderName) -> bool {
@@ -392,6 +506,7 @@ fn full(text: String) -> Body {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::config::JobLimits;
     use std::sync::Mutex;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -422,6 +537,12 @@ mod tests {
                 };
                 log.lock().expect("log").push(request);
                 let _ = stream.write_all(answer.as_bytes()).await;
+                if answer.is_empty() || answer.contains("Length: 999") {
+                    // Still working on it.
+                    tokio::spawn(async move {
+                        let _ = stream.read_u8().await;
+                    });
+                }
             }
         });
         (url, seen)
@@ -438,10 +559,17 @@ mod tests {
         _dir: tempfile::TempDir,
         gateway: Gateway,
         seen: Arc<Mutex<Vec<String>>>,
+        meter: Arc<Meter>,
+        refused: Arc<Mutex<Vec<String>>>,
     }
 
     #[cfg(unix)]
     async fn setup(answer: String) -> Setup {
+        setup_with_limits(answer, JobLimits::default()).await
+    }
+
+    #[cfg(unix)]
+    async fn setup_with_limits(answer: String, limits: JobLimits) -> Setup {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("sign-in.json");
@@ -451,6 +579,7 @@ mod tests {
         let model = ModelSpec {
             url,
             id: "m".to_owned(),
+            also: BTreeSet::from(["small".to_owned()]),
             sign_in: SignIn::JsonFile {
                 path,
                 field: "key".to_owned(),
@@ -458,10 +587,15 @@ mod tests {
                 renew: Some("log in".to_owned()),
             },
         };
+        let meter = Meter::open(dir.path(), "job", limits).expect("meter");
+        let refused = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&refused);
         let gateway = Gateway::open(
             &model,
             &BTreeSet::from(["POST /chat/completions".to_owned()]),
             &BTreeSet::from(["x-vendor-*".to_owned()]),
+            Arc::clone(&meter),
+            Arc::new(move |model| log.lock().expect("log").push(model.to_owned())),
         )
         .await
         .expect("open");
@@ -469,10 +603,21 @@ mod tests {
             _dir: dir,
             gateway,
             seen,
+            meter,
+            refused,
         }
     }
 
     async fn post(gateway: &Gateway, path: &str, token: &str) -> (u16, String) {
+        post_body(gateway, path, token, FOR_M).await
+    }
+
+    async fn post_body(
+        gateway: &Gateway,
+        path: &str,
+        token: &str,
+        body: &'static str,
+    ) -> (u16, String) {
         let answer = reqwest::Client::builder()
             .no_proxy()
             .build()
@@ -484,7 +629,7 @@ mod tests {
             .header("x-forwarded-for", "1.2.3.4")
             .header("x-vendor-version", "7")
             .header("x-other", "no")
-            .body("{}")
+            .body(body)
             .send()
             .await
             .expect("answer");
@@ -612,7 +757,6 @@ mod tests {
         setup.gateway.model_problem.borrow().clone()
     }
 
-    #[cfg(unix)]
     const FOR_M: &str = r#"{"model": "m"}"#;
 
     #[cfg(unix)]
@@ -652,7 +796,7 @@ mod tests {
         let (with, without) = (r#"{"data":[{"id":"m"}]}"#, r#"{"data":[{"id":"a"}]}"#);
         for (status, error, list, body) in [
             ("404 Not Found", "no such page", with, FOR_M),
-            ("404 Not Found", "?", without, r#"{"model": "other"}"#),
+            ("404 Not Found", "?", without, r#"{"model": "small"}"#),
             ("404 Not Found", "?", without, "{}"),
             ("400 Bad Request", "too long", without, FOR_M),
             ("500 Internal Server Error", "m", without, FOR_M),
@@ -668,9 +812,134 @@ mod tests {
         let setup = setup(reply("200 OK", "", "hello")).await;
         let missing = Some("missing".to_owned());
         setup.gateway.model_problem.send_replace(missing.clone());
-        let other = r#"{"model": "other"}"#;
+        let other = r#"{"model": "small"}"#;
         assert_eq!(problem_after(&setup, other).await, missing);
         assert_eq!(problem_after(&setup, FOR_M).await, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_owners_models_can_be_asked() {
+        let setup = setup(reply("200 OK", "", r#"{"usage":{"total_tokens":7}}"#)).await;
+        let token = setup.gateway.token.clone();
+        for (body, status) in [
+            (r#"{"model":"dear"}"#, 403),
+            (r#"{"model":"m","model":"dear"}"#, 400),
+            (r#"{"model":"m","MODEL":"dear"}"#, 400),
+            ("{}", 400),
+            ("model=m", 400),
+        ] {
+            let answer = post_body(&setup.gateway, "/chat/completions", &token, body).await;
+            assert_eq!(answer.0, status, "{body}");
+        }
+        assert!(setup.seen.lock().expect("log").is_empty());
+        assert_eq!(*setup.refused.lock().expect("log"), ["dear"]);
+        assert_eq!(setup.meter.used().model_calls, 5, "refused ones count");
+        for body in [FOR_M, r#"{"model":"small"}"#] {
+            let answer = post_body(&setup.gateway, "/chat/completions", &token, body).await;
+            assert_eq!(answer.0, 200, "{body}");
+        }
+        assert_eq!(setup.meter.used().model_calls, 7);
+        assert_eq!(setup.meter.used().tokens, 14);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_streamed_answer_is_counted_and_not_changed() {
+        let text = "data: {\"choices\":[]}\n\ndata: {\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n";
+        let limits = JobLimits {
+            tokens: Some(11),
+            ..JobLimits::default()
+        };
+        let answer = reply("200 OK", "Content-Type: text/event-stream\r\n", text);
+        let setup = setup_with_limits(answer, limits).await;
+        let token = setup.gateway.token.clone();
+        let ask = r#"{"model":"m","stream":true}"#;
+        let answer = post_body(&setup.gateway, "/chat/completions", &token, ask).await;
+        assert_eq!(answer, (200, text.to_owned()));
+        assert!(setup.seen.lock().expect("log")[0].contains(r#""include_usage":true"#));
+        assert_eq!(setup.meter.used().tokens, 11);
+        assert!(
+            setup.meter.reached.borrow().is_none(),
+            "it may still finish"
+        );
+        let (status, text) = post(&setup.gateway, "/chat/completions", &token).await;
+        assert!(status == 429 && text.contains("its limit is 11"), "{text}");
+        assert_eq!(setup.seen.lock().expect("log").len(), 1);
+    }
+
+    /// Hang up after `answer` has begun, or before it when it is empty.
+    #[cfg(unix)]
+    async fn hang_up_on(answer: &str) -> Setup {
+        let limits = JobLimits {
+            tokens: Some(100),
+            ..JobLimits::default()
+        };
+        let setup = setup_with_limits(answer.to_owned(), limits).await;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", setup.gateway.door.port()))
+            .await
+            .expect("connect");
+        let request = format!(
+            "POST /chat/completions HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{FOR_M}",
+            setup.gateway.token,
+            FOR_M.len()
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        if answer.is_empty() {
+            while setup.seen.lock().expect("log").is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } else {
+            stream.read_u8().await.expect("the answer begins");
+        }
+        setup
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_that_hangs_up_cannot_hide_tokens() {
+        let begun = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\ndata: {}\n\n";
+        for answer in [begun, ""] {
+            let setup = hang_up_on(answer).await;
+            let mut reached = setup.meter.reached.subscribe();
+            let why = timeout(Duration::from_secs(5), reached.wait_for(Option::is_some));
+            why.await.expect("in time").expect("open");
+            assert_eq!(setup.meter.used().uncounted_answers, 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_that_breaks_off_may_have_used_tokens() {
+        let limits = JobLimits {
+            tokens: Some(100),
+            ..JobLimits::default()
+        };
+        let setup = setup_with_limits("nonsense\r\n\r\n".to_owned(), limits).await;
+        let token = setup.gateway.token.clone();
+        assert_eq!(
+            post(&setup.gateway, "/chat/completions", &token).await.0,
+            502
+        );
+        assert_eq!(setup.meter.used().uncounted_answers, 1);
+        assert!(setup.meter.reached.borrow().is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_that_the_model_refuses_uses_no_tokens() {
+        let limits = JobLimits {
+            tokens: Some(100),
+            ..JobLimits::default()
+        };
+        let setup = setup_with_limits(reply("429 Too Many Requests", "", "later"), limits).await;
+        let token = setup.gateway.token.clone();
+        assert_eq!(
+            post(&setup.gateway, "/chat/completions", &token).await.0,
+            429
+        );
+        assert!(setup.meter.reached.borrow().is_none());
+        assert_eq!(setup.meter.used().uncounted_answers, 0);
     }
 
     #[test]

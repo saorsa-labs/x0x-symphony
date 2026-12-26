@@ -5,8 +5,8 @@ use std::{path::Path, time::Duration};
 use async_trait::async_trait;
 use serde_json::Value;
 use x0x_symphony_core::{
-    CheckOutcome, EventStream, Prompt, Runner, RunnerCapabilities, SessionContext, SessionHandle,
-    SymphonyError, TurnOutcome, UsageReport,
+    CheckOutcome, EventStream, IssueId, Prompt, Runner, RunnerCapabilities, SessionContext,
+    SessionHandle, SymphonyError, TurnOutcome, UsageReport,
 };
 use x0x_symphony_runner_agent::{AgentRunner, AgentsConfig};
 use x0x_symphony_runner_shell::{RunnerSpec, ShellRunner};
@@ -73,7 +73,7 @@ impl ConfiguredRunner {
             if !agents.allow_workflow_hooks {
                 refuse_hooks(workflow)?;
             }
-            let runner = AgentRunner::for_workflow(&agents, runner)?;
+            let runner = AgentRunner::for_workflow(&agents, runner, data_dir)?;
             runner.check_ready()?;
             return Ok(Self::Agent(Box::new(runner)));
         }
@@ -188,6 +188,10 @@ impl Runner for ConfiguredRunner {
 
     async fn stop_session(&self, sess: SessionHandle) -> x0x_symphony_core::Result<UsageReport> {
         self.inner().stop_session(sess).await
+    }
+
+    async fn job_done(&self, issue: &IssueId) {
+        self.inner().job_done(issue).await;
     }
 }
 
