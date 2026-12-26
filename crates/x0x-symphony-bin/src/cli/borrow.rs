@@ -130,8 +130,8 @@ fn format_terms(terms: &OfferTerms) -> String {
         "- They also decide what the model answers, so they can steer the agent. It works in the \
          strict sandbox, and only on projects that you allow."
             .to_owned(),
-        "- Your project's git history is left out. Its files are not checked for passwords or \
-         keys."
+        "- Your project's git history is left out. A job stops before it sends a key or password \
+         that is easy to recognize. Others are not noticed."
             .to_owned(),
         "- If they switch their machine off, the job waits. No other model takes over.".to_owned(),
     ])

@@ -59,6 +59,10 @@ pub struct ProjectSpec {
     /// `x0x-symphony borrow` gave them. Their lenders can read the project.
     #[serde(default)]
     pub loans: BTreeSet<String>,
+    /// Passwords and keys in the project that are not real, such as those in
+    /// tests. A borrowed model may see them. Any other stops the job.
+    #[serde(default)]
+    pub made_up_keys: BTreeSet<String>,
 }
 
 const fn default_history() -> u32 {
@@ -116,6 +120,9 @@ pub struct ModelSpec {
     /// run code for it. It can send the project anywhere that way.
     #[serde(default)]
     pub hosted_tools: bool,
+    /// The project's `made_up_keys`, which a borrowed model may see.
+    #[serde(skip)]
+    pub(crate) made_up_keys: BTreeSet<String>,
     /// Sign-in added by the gateway, outside the sandbox.
     #[serde(default)]
     pub sign_in: SignIn,
@@ -324,14 +331,14 @@ impl AgentsConfig {
         })
     }
 
-    /// Check that an agent that uses the borrowed model `loan` may work on
-    /// `project`.
+    /// The project that an agent with the borrowed model `loan` works on, if it
+    /// may.
     ///
     /// # Errors
     ///
     /// Returns an error when the owner has not allowed it, or there is no
     /// project.
-    pub fn check_loan(&self, loan: &str, project: Option<&str>) -> Result<()> {
+    pub fn check_loan(&self, loan: &str, project: Option<&str>) -> Result<&ProjectSpec> {
         let Some(project) = project else {
             return Err(Error::config(
                 "workspace.project",
@@ -341,8 +348,9 @@ impl AgentsConfig {
                 ),
             ));
         };
-        if self.project(project)?.loans.contains(loan) {
-            return Ok(());
+        let spec = self.project(project)?;
+        if spec.loans.contains(loan) {
+            return Ok(spec);
         }
         Err(Error::config(
             format!("projects.{project}.loans"),
@@ -826,16 +834,17 @@ mod tests {
 
     #[test]
     fn a_project_has_to_allow_a_loan() {
-        let yaml = "projects: {app: {folder: /code/app, loans: [kestrel]}, own: {folder: /own}}";
+        let yaml = "projects: {app: {folder: /code/app, loans: [kestrel], made_up_keys: [abc]}, own: {folder: /own}}";
         let config = AgentsConfig::from_owner_yaml(yaml).expect("owner file");
-        assert!(config.check_loan("kestrel", Some("app")).is_ok());
+        let project = config.check_loan("kestrel", Some("app")).expect("allowed");
+        assert!(project.made_up_keys.contains("abc"));
         for (loan, project, wanted) in [
             ("osprey", Some("app"), "projects.app.loans"),
             ("kestrel", Some("own"), "projects.own.loans"),
             ("kestrel", Some("other"), "no project is called"),
             ("kestrel", None, "name a project"),
         ] {
-            let refused = message(config.check_loan(loan, project));
+            let refused = message(config.check_loan(loan, project).map(drop));
             assert!(refused.contains(wanted), "{refused}");
         }
     }

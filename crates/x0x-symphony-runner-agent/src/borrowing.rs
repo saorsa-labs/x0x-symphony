@@ -5,7 +5,7 @@
 //! never in the agent's hands, and the sandbox keeps that port closed to it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
@@ -620,12 +620,13 @@ impl Drop for OpenWay {
 
 impl Route {
     /// What the gateway needs to know.
-    pub(crate) fn model(&self) -> ModelSpec {
+    pub(crate) fn model(&self, made_up_keys: BTreeSet<String>) -> ModelSpec {
         ModelSpec {
             loan: Some(self.name.clone()),
             url: format!("http://{}/v1", self.way.way.local),
             id: self.loan.model.clone(),
             sign_in: SignIn::Held(Secret::new(self.loan.grant.clone())),
+            made_up_keys,
             ..ModelSpec::default()
         }
     }

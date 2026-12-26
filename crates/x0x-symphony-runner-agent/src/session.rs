@@ -129,7 +129,7 @@ impl Session {
             Some(loan) => {
                 let route = borrow(loan, borrowing, &meter).await?;
                 let mut agent = AgentSpec::clone(&agent);
-                agent.model = Some(route.model());
+                agent.model = agent.model.map(|wanted| route.model(wanted.made_up_keys));
                 (Arc::new(agent), Some(route))
             }
             None => (agent, None),
