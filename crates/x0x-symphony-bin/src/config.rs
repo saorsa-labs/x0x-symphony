@@ -15,7 +15,6 @@ use x0x_symphony_core::{
 use x0x_symphony_orchestrator::{
     Config as OrchestratorConfig, NetworkDispatchPolicy, RetentionPolicy, RetryPolicy, TrustLevel,
 };
-use x0x_symphony_runner_shell::RunnerSpec;
 use x0x_symphony_signing::SigningPolicy;
 
 const LEGACY_CODEX_BLOCK_REMOVAL: &str = "`codex:` top-level block was removed in XSY-0031 and is no longer supported; use `runner: {kind: shell, preset: codex}` instead. See docs/symphony/operator.md#migrating-from-the-legacy-codex-block.";
@@ -98,7 +97,7 @@ pub struct WorkflowConfig {
     pub sharding: ShardingConfig,
     /// Worker gossip advertisement settings.
     pub workers: WorkersConfig,
-    /// Raw runner block used by `RunnerSpec`.
+    /// Raw runner block used by [`crate::runner::ConfiguredRunner`].
     pub runner: Value,
     /// Non-fatal configuration warnings surfaced by `config check`.
     pub warnings: Vec<String>,
@@ -303,7 +302,7 @@ impl WorkflowConfig {
         let runner = parse_runner(root, &raw, &mut problems);
 
         if problems.is_empty() {
-            if let Err(error) = RunnerSpec::from_workflow_config(&raw) {
+            if let Err(error) = crate::runner::check_block(&raw) {
                 problems.push(format!("runner block does not resolve: {error}"));
             }
         }
@@ -817,8 +816,8 @@ fn parse_runner(
     let runner = required_object(root, "runner", problems)?;
     let kind = required_string(runner, "runner.kind", problems);
     if let Some(value) = &kind {
-        if value != "shell" {
-            problems.push("runner.kind must be `shell` for M1".to_owned());
+        if value != "shell" && value != "agent" {
+            problems.push("runner.kind must be `shell` or `agent`".to_owned());
         }
     }
     let _ = kind?;

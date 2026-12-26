@@ -26,6 +26,9 @@ use crate::{Error, Result};
 
 const STDOUT_LOG: &str = "stdout.log";
 const STDERR_LOG: &str = "stderr.log";
+/// What an agent did, one JSON object per line. Only written by runners that
+/// report it.
+const ACTIVITY_LOG: &str = "activity.jsonl";
 const MANIFEST_JSON: &str = "manifest.json";
 
 #[derive(Clone, Debug, Serialize)]
@@ -255,6 +258,18 @@ async fn write_runner_events(
                     &artifact_counter,
                     &mut stderr,
                     &stderr_path,
+                )?;
+            }
+            RunnerEventKind::Activity | RunnerEventKind::Stopped => {
+                let path = proof_dir.join(ACTIVITY_LOG);
+                let message = event.message.unwrap_or_default();
+                let detail = serde_json::from_str::<serde_json::Value>(&message)
+                    .unwrap_or(serde_json::Value::String(message));
+                let line = serde_json::json!({"event": event.kind.as_str(), "detail": detail});
+                write_all(
+                    &mut append_file(&path)?,
+                    &path,
+                    format!("{line}\n").as_bytes(),
                 )?;
             }
             RunnerEventKind::SessionStarted | RunnerEventKind::TurnCompleted => {}

@@ -296,15 +296,34 @@ fn parse_exit_code(summary: Option<&str>) -> Option<i32> {
 }
 
 const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(10);
+/// Only for runners that run checks themselves.
+const VALIDATION_TIMEOUT: Duration = Duration::from_hours(1);
 
-async fn changed_files_from_git_diff(workspace_path: &Path) -> Vec<String> {
+async fn changed_files_from_git_diff(
+    runner: &impl Runner,
+    workspace_path: &Path,
+) -> Result<Vec<String>> {
+    let command = ["git", "diff", "--name-only"].map(str::to_owned);
+    if let Some(outcome) = runner
+        .run_check(workspace_path, &command, GIT_DIFF_TIMEOUT)
+        .await?
+    {
+        if outcome.exit_code == Some(0) {
+            return Ok(file_names(&outcome.stdout));
+        }
+        warn!(
+            workspace = %workspace_path.display(),
+            ?outcome.exit_code,
+            "git diff --name-only failed; handoff files_changed left empty"
+        );
+        return Ok(Vec::new());
+    }
+
     let output = timeout(
         GIT_DIFF_TIMEOUT,
-        Command::new("git")
-            .arg("-C")
-            .arg(workspace_path)
-            .arg("diff")
-            .arg("--name-only")
+        Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(workspace_path)
             .output(),
     )
     .await;
@@ -317,7 +336,7 @@ async fn changed_files_from_git_diff(workspace_path: &Path) -> Vec<String> {
                 error = %source,
                 "git diff --name-only failed; handoff files_changed left empty"
             );
-            return Vec::new();
+            return Ok(Vec::new());
         }
         Err(_) => {
             warn!(
@@ -325,7 +344,7 @@ async fn changed_files_from_git_diff(workspace_path: &Path) -> Vec<String> {
                 timeout_ms = GIT_DIFF_TIMEOUT.as_millis(),
                 "git diff --name-only timed out; handoff files_changed left empty"
             );
-            return Vec::new();
+            return Ok(Vec::new());
         }
     };
 
@@ -336,52 +355,73 @@ async fn changed_files_from_git_diff(workspace_path: &Path) -> Vec<String> {
             stderr = %String::from_utf8_lossy(&output.stderr).trim(),
             "git diff --name-only returned non-zero; handoff files_changed left empty"
         );
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
+    Ok(file_names(&String::from_utf8_lossy(&output.stdout)))
+}
+
+fn file_names(text: &str) -> Vec<String> {
+    text.lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(ToOwned::to_owned)
         .collect()
 }
 
+/// What checking finished work showed.
+#[derive(Default)]
+struct WorkChecks {
+    validation: Vec<ValidationResult>,
+    files_changed: Vec<String>,
+}
+
+impl WorkChecks {
+    async fn run(runner: &impl Runner, workspace_path: &Path, commands: &[String]) -> Result<Self> {
+        Ok(Self {
+            validation: run_validation_commands(runner, workspace_path, commands).await?,
+            files_changed: changed_files_from_git_diff(runner, workspace_path).await?,
+        })
+    }
+}
+
 async fn run_validation_commands(
+    runner: &impl Runner,
     workspace_path: &Path,
     commands: &[String],
-) -> Vec<ValidationResult> {
+) -> Result<Vec<ValidationResult>> {
     let mut results = Vec::with_capacity(commands.len());
     for command in commands
         .iter()
         .map(|command| command.trim())
         .filter(|command| !command.is_empty())
     {
-        results.push(run_validation_command(workspace_path, command).await);
+        results.push(run_validation_command(runner, workspace_path, command).await?);
     }
-    results
+    Ok(results)
 }
 
-async fn run_validation_command(workspace_path: &Path, command: &str) -> ValidationResult {
+async fn run_validation_command(
+    runner: &impl Runner,
+    workspace_path: &Path,
+    command: &str,
+) -> Result<ValidationResult> {
+    let shell = ["sh", "-c", command].map(str::to_owned);
+    if let Some(outcome) = runner
+        .run_check(workspace_path, &shell, VALIDATION_TIMEOUT)
+        .await?
+    {
+        return Ok(validation_result(command, outcome.exit_code));
+    }
+
     let mut process = shell_command(command);
     process.current_dir(workspace_path);
     process.stdin(Stdio::null());
     process.stdout(Stdio::null());
     process.stderr(Stdio::null());
 
-    match process.status().await {
-        Ok(status) => {
-            let validation_status = if status.success() {
-                ValidationStatus::Passed
-            } else {
-                ValidationStatus::Failed
-            };
-            let mut result = ValidationResult::new(command, validation_status);
-            if let Some(code) = status.code() {
-                result = result.with_exit_code(code);
-            }
-            result
-        }
+    Ok(match process.status().await {
+        Ok(status) => validation_result(command, status.code()),
         Err(source) => {
             warn!(
                 workspace = %workspace_path.display(),
@@ -391,6 +431,19 @@ async fn run_validation_command(workspace_path: &Path, command: &str) -> Validat
             );
             ValidationResult::new(command, ValidationStatus::Failed)
         }
+    })
+}
+
+fn validation_result(command: &str, exit_code: Option<i32>) -> ValidationResult {
+    let status = if exit_code == Some(0) {
+        ValidationStatus::Passed
+    } else {
+        ValidationStatus::Failed
+    };
+    let result = ValidationResult::new(command, status);
+    match exit_code {
+        Some(code) => result.with_exit_code(code),
+        None => result,
     }
 }
 
@@ -584,13 +637,12 @@ where
 
             self.warn_after_run_hook_failure(&claim, &handle, &mut proof)
                 .await;
+            let (outcome, checks) = self.check_work(&issue, &workspace_path, outcome).await;
             let exit_code = turn_exit_code(&outcome.status, outcome.summary.as_deref());
 
             match outcome.status {
                 TurnStatus::Succeeded => {
-                    let handoff = self
-                        .build_success_handoff(&issue, &workspace_path, &proof, attempts, &outcome)
-                        .await;
+                    let handoff = self.build_success_handoff(&proof, attempts, &outcome, checks);
                     guard.cancel_heartbeat();
                     self.tracker.handoff(&claim, handoff).await?;
                     self.cleanup_if_terminal(&claim, &handle, "review", &mut proof)
@@ -1254,27 +1306,47 @@ where
         Ok(())
     }
 
-    async fn build_success_handoff(
+    /// Run the checks on finished work. Work that could not be checked safely
+    /// has failed.
+    async fn check_work(
         &self,
         issue: &Issue,
         workspace_path: &Path,
+        outcome: CompletedTurn,
+    ) -> (CompletedTurn, WorkChecks) {
+        if outcome.status != TurnStatus::Succeeded {
+            return (outcome, WorkChecks::default());
+        }
+        let commands = configured_validation_commands(&self.config.validation_commands, issue);
+        match WorkChecks::run(self.runner.as_ref(), workspace_path, &commands).await {
+            Ok(checks) => (outcome, checks),
+            Err(error) => {
+                warn!(%error, "the work could not be checked safely");
+                let failed = CompletedTurn {
+                    status: TurnStatus::Failed,
+                    summary: Some(error.to_string()),
+                };
+                (failed, WorkChecks::default())
+            }
+        }
+    }
+
+    fn build_success_handoff(
+        &self,
         proof: &ProofRun,
         attempts: u32,
         outcome: &CompletedTurn,
+        checks: WorkChecks,
     ) -> Handoff {
-        let validation_commands =
-            configured_validation_commands(&self.config.validation_commands, issue);
-        let validation = run_validation_commands(workspace_path, &validation_commands).await;
-        let files_changed = changed_files_from_git_diff(workspace_path).await;
         let follow_ups = follow_ups_from_summary(outcome.summary.as_deref());
         let mut handoff = Handoff::new(format!(
             "runner '{}' succeeded after {attempts} attempt(s)",
             self.runner.name()
         ))
-        .with_files_changed(files_changed)
+        .with_files_changed(checks.files_changed)
         .with_follow_ups(follow_ups)
         .with_proofs_dir(proof.relative_dir().to_owned());
-        for result in validation {
+        for result in checks.validation {
             handoff = handoff.with_validation(result);
         }
         handoff
@@ -1315,7 +1387,7 @@ where
         };
         let outcome = match selected {
             RunSelection::Shutdown(session) => {
-                let _ = self.runner.stop_session(session).await;
+                let _ = self.stop_session(session).await;
                 join_event_writer(event_writer).await?;
                 guard.cancel_heartbeat();
                 self.tracker
@@ -1329,17 +1401,38 @@ where
             }
             RunSelection::Turn(Ok(outcome)) => outcome,
             RunSelection::Turn(Err(error)) => {
-                let _ = self.runner.stop_session(stop_on_error).await;
+                let _ = self.stop_session(stop_on_error).await;
                 join_event_writer(event_writer).await?;
                 return Err(error);
             }
         };
-        let _ = self.runner.stop_session(outcome.session).await;
+        let stopped = self.stop_session(outcome.session).await;
         join_event_writer(event_writer).await?;
-        Ok(AttemptOutcome::Completed(CompletedTurn {
-            status: outcome.status,
-            summary: outcome.summary,
+        Ok(AttemptOutcome::Completed(match stopped {
+            Ok(()) => CompletedTurn {
+                status: outcome.status,
+                summary: outcome.summary,
+            },
+            // Work that may still be going on has not succeeded.
+            Err(error) => CompletedTurn {
+                status: TurnStatus::Failed,
+                summary: Some(error),
+            },
         }))
+    }
+
+    async fn stop_session(
+        &self,
+        session: x0x_symphony_core::SessionHandle,
+    ) -> std::result::Result<(), String> {
+        self.runner
+            .stop_session(session)
+            .await
+            .map(drop)
+            .map_err(|error| {
+                warn!(%error, "runner did not stop cleanly");
+                error.to_string()
+            })
     }
 
     async fn block_if_hook_failed(

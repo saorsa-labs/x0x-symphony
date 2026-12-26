@@ -1,6 +1,11 @@
 //! Runner trait and session event types.
 
-use std::{collections::BTreeMap, path::PathBuf, pin::Pin};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    pin::Pin,
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use futures_core::Stream;
@@ -576,6 +581,11 @@ pub enum RunnerEventKind {
     Artifact,
     /// Runner reported an error.
     Error,
+    /// Something the agent did or asked for, as JSON.
+    Activity,
+    /// The agent was stopped, as JSON: whether that is confirmed, and if not,
+    /// why.
+    Stopped,
 }
 
 impl RunnerEventKind {
@@ -597,6 +607,8 @@ impl RunnerEventKind {
             Self::TurnCompleted => "turn_completed",
             Self::Artifact => "artifact",
             Self::Error => "error",
+            Self::Activity => "activity",
+            Self::Stopped => "stopped",
         }
     }
 }
@@ -730,4 +742,34 @@ pub trait Runner: Send + Sync {
 
     /// Stop a session and return final usage.
     async fn stop_session(&self, sess: SessionHandle) -> Result<UsageReport>;
+
+    /// Run a command in a workspace that this runner's work may have changed,
+    /// under the same limits as the work itself and for at most `limit`. Such
+    /// a workspace can contain code that runs when a test or even `git` starts
+    /// there.
+    ///
+    /// Returns `None` when this runner sets no limits, and the caller runs the
+    /// command itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command could not be run, or when something it
+    /// started may still be running. The work has failed then.
+    async fn run_check(
+        &self,
+        _workspace: &Path,
+        _command: &[String],
+        _limit: Duration,
+    ) -> Result<Option<CheckOutcome>> {
+        Ok(None)
+    }
+}
+
+/// Result of [`Runner::run_check`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CheckOutcome {
+    /// Exit code, unless the command was ended by a signal or took too long.
+    pub exit_code: Option<i32>,
+    /// What it wrote to standard output, up to a limit.
+    pub stdout: String,
 }

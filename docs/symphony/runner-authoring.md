@@ -2,7 +2,9 @@
 
 How to write and configure a runner for x0x-symphony, and how to add a new
 shell preset. This guide targets the current shell runner
-(`x0x-symphony-runner-shell`).
+(`x0x-symphony-runner-shell`). To run a coding agent in a strict sandbox, use
+`runner.kind: agent` instead; see the
+[agent runner](../../crates/x0x-symphony-runner-agent/README.md).
 
 For the trait definition see `x0x_symphony_core::Runner`
 (`crates/x0x-symphony-core/src/runner.rs`); for the architecture see

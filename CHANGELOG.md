@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Agent runner** (`runner.kind: agent`, macOS): runs Grok Build, or a local
+  model through pi, in a deny-by-default sandbox. The agent reaches its model
+  through a gateway that adds the sign-in outside the sandbox, and a stop
+  reports whether everything is gone. Agents are defined by the machine's owner
+  in `agents.yaml`; a workflow can only name one. See ADR-0007.
+- `x0x-symphony agents` lists the agents and local model servers on this
+  machine.
+- `saorsa_sandbox::StrictPolicy` and `ConfinedChild`.
+- `Runner::run_check`: a runner can run validation commands and `git diff`
+  itself. The agent runner runs them in its sandbox.
+- Runner events `Activity` and `Stopped`, saved as `activity.jsonl` in the proof
+  folder.
+
+### Changed
+
+- On macOS and Linux, `x0x-symphonyd` starts itself again when its environment
+  holds secrets, so that other programs cannot read them there. The process id
+  stays the same, and standard input is no longer passed on in that case.
+- An attempt fails when its runner cannot stop the session properly.
+
 ## [v0.2.0] — 2026-07-16
 
 Tracker Integrity v2 (#10, PR #11): replicated tracker state is now

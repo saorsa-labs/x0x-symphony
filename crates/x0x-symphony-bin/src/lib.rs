@@ -12,5 +12,9 @@ pub mod cli;
 pub mod client;
 /// `WORKFLOW.md` frontmatter loading and validation.
 pub mod config;
+/// The runner a workflow asks for.
+pub mod runner;
+#[cfg(unix)]
+pub mod secrets;
 /// Worker gossip advertisement and live-view maintenance.
 pub mod workers;

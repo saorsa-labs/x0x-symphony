@@ -29,8 +29,8 @@ pub use issue::{
     VerificationNotice, VerificationNoticeKind,
 };
 pub use runner::{
-    EventStream, Prompt, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind, SessionContext,
-    SessionHandle, SessionId, TurnOutcome, TurnStatus, UsageReport,
+    CheckOutcome, EventStream, Prompt, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind,
+    SessionContext, SessionHandle, SessionId, TurnOutcome, TurnStatus, UsageReport,
 };
 pub use signing::{
     constant_time_eq, sha256_hex, SignatureEnvelope, CLAIM_CONTEXT, HANDOFF_CONTEXT,
