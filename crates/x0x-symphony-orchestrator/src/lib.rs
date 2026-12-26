@@ -783,7 +783,8 @@ where
     /// On shutdown it stops claiming and lets in-flight runs release cleanly.
     ///
     /// # Errors
-    /// Propagates the first non-recoverable tracker/runner error.
+    /// Propagates the first tracker, workspace or proof error. A runner error
+    /// only fails the issue it happened on.
     pub async fn run(&self) -> Result<()> {
         let _ = self.reconcile().await;
         loop {

@@ -155,6 +155,15 @@ impl ProofRun {
         self.hooks.push(format!("{phase_name}:{status}"));
     }
 
+    pub(crate) fn record_failed_attempt(&self, reason: &str) -> Result<()> {
+        let path = self.dir.join(STDERR_LOG);
+        write_all(
+            &mut append_file(&path)?,
+            &path,
+            format!("[attempt-failed] {reason}\n").as_bytes(),
+        )
+    }
+
     pub(crate) fn spawn_event_writer(
         &self,
         events: EventStream,
