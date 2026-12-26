@@ -327,11 +327,42 @@ non-zero on any missing/invalid key, printing one clear error per problem:
 |-------|---------------|
 | `tracker` | `kind` (`x0x_crdt`; aliases `crdt`, `x0x`), `list_id`; optional `group` for x0xd named/MLS scoping |
 | `polling` | `interval_ms` (≥ 1) |
-| `workspace` | `root` (`~` expanded) |
+| `workspace` | `root` (`~` expanded); optional `project`, see [Starting from a project](#starting-from-a-project) |
 | `hooks` | `timeout_ms`; `after_create`, `before_run`, `after_run`, and `before_remove` are optional scripts (absent or empty = disabled) |
 | `agent` | `max_concurrent_agents`, `max_concurrent_agents_by_state`, `max_turns`, `max_retry_backoff_ms` |
 | `retention` | Optional proof reaper settings: `proofs_days` (default 30, ≥ 1) and `reap_interval_secs` (default 3600, ≥ 60) |
 | `runner` | `kind` (`shell`); the `runner:` block is then resolved by `RunnerSpec::from_workflow_config` (so `runner.preset` and optional `runner.sandbox` are accepted) |
+
+### Starting from a project
+
+By default a job starts in an empty folder. To start it from a copy of a project
+on this machine, add the project to `agents.yaml` in the data folder:
+
+```yaml
+projects:
+  my-app:
+    folder: ~/code/my-app   # the top folder of a git repository
+    history: 50             # commits to copy; 0 for none
+```
+
+and name it in the workflow with `workspace.project: my-app`. A workflow cannot
+give a folder itself.
+
+The copy holds the project as it is now, uncommitted work included. The project
+is only read. These stay behind, and the daemon logs all but the first:
+
+- everything git ignores, so also build output;
+- untracked files with well-known secret names, such as `*.env` or `*.pem`;
+- untracked files above 10 MB;
+- submodules and other repositories inside the project;
+- links that lead out of the project.
+
+A secret that is committed, now or in the copied history, does come along. Use
+`history: 0` if old commits hold one.
+
+The copy has no remotes, hooks or settings from the project. Nothing is written
+back: take the work from the job's folder under `workspace.root`. A folder is
+deleted when its issue reaches a terminal state.
 
 Minimal x0x CRDT tracker/signing configuration:
 

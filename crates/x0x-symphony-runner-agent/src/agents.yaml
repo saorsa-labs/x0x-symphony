@@ -75,3 +75,7 @@ model_servers:
   - http://127.0.0.1:11434/v1
   - http://127.0.0.1:1234/v1
   - http://127.0.0.1:8080/v1
+
+# Projects on this machine that a workflow may start jobs from, by name:
+#   my-app: {folder: ~/code/my-app, history: 50}
+projects: {}

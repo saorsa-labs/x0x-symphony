@@ -44,6 +44,25 @@ pub enum Error {
         source: io::Error,
     },
 
+    /// A job could not start from the owner's project.
+    #[error("project {folder}: {reason}", folder = .folder.display())]
+    Project {
+        /// The project's folder.
+        folder: PathBuf,
+        /// What went wrong.
+        reason: String,
+    },
+
+    /// Keeping a job's start commit failed.
+    #[error("failed to keep the start of a job in {path}: {source}", path = .path.display())]
+    StartRecord {
+        /// File with the commit id.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+
     /// Setting owner-only permissions on a newly-created directory failed.
     #[error("failed to set owner-only permissions on {path}: {source}", path = .path.display())]
     SetPermissions {
@@ -95,7 +114,7 @@ pub enum Error {
     },
 
     /// Removing a workspace failed.
-    #[error("failed to remove workspace directory {path}: {source}", path = .path.display())]
+    #[error("failed to remove {path}: {source}", path = .path.display())]
     RemoveDir {
         /// Directory path.
         path: PathBuf,

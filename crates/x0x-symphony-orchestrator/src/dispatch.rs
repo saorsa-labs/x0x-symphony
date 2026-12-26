@@ -328,70 +328,80 @@ fn parse_exit_code(summary: Option<&str>) -> Option<i32> {
     None
 }
 
-const GIT_DIFF_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_DIFF_TIMEOUT: Duration = Duration::from_mins(1);
 /// Only for runners that run checks themselves.
 const VALIDATION_TIMEOUT: Duration = Duration::from_hours(1);
 
-async fn changed_files_from_git_diff(
+/// Lists what differs from the commit `$1`, new files included.
+///
+/// The agent can write inside `.git`, so this trusts nothing there that could
+/// hide a change: not the index, replaced commits, or `.git/info/exclude`. What
+/// it committed counts too, even if a `.gitignore` names it.
+const CHANGED_SINCE: &str = r#"
+own=$(mktemp -d "${TMPDIR:-/tmp}/changed.XXXXXX") || exit
+export GIT_INDEX_FILE="$own/index" GIT_NO_REPLACE_OBJECTS=1
+git read-tree "$1" && {
+    git diff --name-only "$1" &&
+    git diff --name-only "$1" HEAD &&
+    git ls-files --others --exclude-per-directory=.gitignore
+} > "$own/files" && sort -u "$own/files"
+result=$?
+rm -rf "$own"
+exit $result
+"#;
+
+async fn changed_files(runner: &impl Runner, workspace: &WorkspaceHandle) -> Result<Vec<String>> {
+    let command = match &workspace.start_commit {
+        Some(start) => vec!["sh", "-c", CHANGED_SINCE, "sh", start],
+        None => vec!["git", "diff", "--name-only"],
+    };
+    match output_of(runner, &workspace.path, &command).await? {
+        Ok(names) => Ok(file_names(&names)),
+        // The repository was fine when the job started, so the work broke it.
+        // "Nothing changed" would be wrong.
+        Err(problem) if workspace.start_commit.is_some() => Err(Error::Core(
+            SymphonyError::Runner(format!("git could not list the changed files: {problem}")),
+        )),
+        Err(problem) => {
+            warn!(
+                workspace = %workspace.path.display(),
+                problem,
+                "git could not list the changed files; handoff files_changed left empty"
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// What a short command says about the workspace, or why it says nothing.
+async fn output_of(
     runner: &impl Runner,
-    workspace_path: &Path,
-) -> Result<Vec<String>> {
-    let command = ["git", "diff", "--name-only"].map(str::to_owned);
+    workspace: &Path,
+    command: &[&str],
+) -> Result<std::result::Result<String, String>> {
+    let owned: Vec<String> = command.iter().map(|part| (*part).to_owned()).collect();
     if let Some(outcome) = runner
-        .run_check(workspace_path, &command, GIT_DIFF_TIMEOUT)
+        .run_check(workspace, &owned, GIT_DIFF_TIMEOUT)
         .await?
     {
-        if outcome.exit_code == Some(0) {
-            return Ok(file_names(&outcome.stdout));
-        }
-        warn!(
-            workspace = %workspace_path.display(),
-            ?outcome.exit_code,
-            "git diff --name-only failed; handoff files_changed left empty"
-        );
-        return Ok(Vec::new());
+        return Ok(match outcome.exit_code {
+            Some(0) => Ok(outcome.stdout),
+            code => Err(format!("exit code {code:?}")),
+        });
     }
-
-    let output = timeout(
-        GIT_DIFF_TIMEOUT,
-        Command::new(&command[0])
-            .args(&command[1..])
-            .current_dir(workspace_path)
-            .output(),
-    )
-    .await;
-
-    let output = match output {
-        Ok(Ok(output)) => output,
-        Ok(Err(source)) => {
-            warn!(
-                workspace = %workspace_path.display(),
-                error = %source,
-                "git diff --name-only failed; handoff files_changed left empty"
-            );
-            return Ok(Vec::new());
+    let output = Command::new(command[0])
+        .args(&command[1..])
+        .current_dir(workspace)
+        .kill_on_drop(true)
+        .output();
+    Ok(match timeout(GIT_DIFF_TIMEOUT, output).await {
+        Ok(Ok(output)) if output.status.success() => {
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
         }
-        Err(_) => {
-            warn!(
-                workspace = %workspace_path.display(),
-                timeout_ms = GIT_DIFF_TIMEOUT.as_millis(),
-                "git diff --name-only timed out; handoff files_changed left empty"
-            );
-            return Ok(Vec::new());
-        }
-    };
-
-    if !output.status.success() {
-        warn!(
-            workspace = %workspace_path.display(),
-            exit_code = ?output.status.code(),
-            stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-            "git diff --name-only returned non-zero; handoff files_changed left empty"
-        );
-        return Ok(Vec::new());
-    }
-
-    Ok(file_names(&String::from_utf8_lossy(&output.stdout)))
+        Ok(Ok(output)) => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("it took too long".to_owned()),
+    })
 }
 
 fn file_names(text: &str) -> Vec<String> {
@@ -410,10 +420,14 @@ struct WorkChecks {
 }
 
 impl WorkChecks {
-    async fn run(runner: &impl Runner, workspace_path: &Path, commands: &[String]) -> Result<Self> {
+    async fn run(
+        runner: &impl Runner,
+        workspace: &WorkspaceHandle,
+        commands: &[String],
+    ) -> Result<Self> {
         Ok(Self {
-            validation: run_validation_commands(runner, workspace_path, commands).await?,
-            files_changed: changed_files_from_git_diff(runner, workspace_path).await?,
+            validation: run_validation_commands(runner, &workspace.path, commands).await?,
+            files_changed: changed_files(runner, workspace).await?,
         })
     }
 }
@@ -693,7 +707,7 @@ where
 
             self.warn_after_run_hook_failure(claim, &handle, &mut proof)
                 .await;
-            let (outcome, checks) = self.check_work(&issue, &workspace_path, outcome).await;
+            let (outcome, checks) = self.check_work(&issue, &handle, outcome).await;
             let exit_code = turn_exit_code(&outcome.status, outcome.summary.as_deref());
 
             match outcome.status {
@@ -1390,14 +1404,14 @@ where
     async fn check_work(
         &self,
         issue: &Issue,
-        workspace_path: &Path,
+        workspace: &WorkspaceHandle,
         outcome: CompletedTurn,
     ) -> (CompletedTurn, WorkChecks) {
         if outcome.status != TurnStatus::Succeeded {
             return (outcome, WorkChecks::default());
         }
         let commands = configured_validation_commands(&self.config.validation_commands, issue);
-        match WorkChecks::run(self.runner.as_ref(), workspace_path, &commands).await {
+        match WorkChecks::run(self.runner.as_ref(), workspace, &commands).await {
             Ok(checks) => (outcome, checks),
             Err(error) => {
                 warn!(%error, "the work could not be checked safely");

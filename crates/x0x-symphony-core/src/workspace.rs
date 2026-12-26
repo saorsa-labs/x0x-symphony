@@ -214,6 +214,10 @@ pub struct WorkspaceHandle {
     pub path: PathBuf,
     /// Whether the workspace directory was created for this call.
     pub created_now: bool,
+    /// Commit that holds the workspace as it was before any work, when it
+    /// started from a project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_commit: Option<String>,
 }
 
 impl WorkspaceHandle {
@@ -235,6 +239,7 @@ impl WorkspaceHandle {
             issue_id,
             path,
             created_now,
+            start_commit: None,
         }
     }
 }

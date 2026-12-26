@@ -13,7 +13,11 @@ use clap::Parser;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::broadcast};
 use tracing::{error, info, warn};
-use x0x_symphony_bin::{api, auth, config, runner::ConfiguredRunner, workers};
+use x0x_symphony_bin::{
+    api, auth, config,
+    runner::{workspace_manager, ConfiguredRunner},
+    workers,
+};
 use x0x_symphony_core::{AgentId, IssueId};
 use x0x_symphony_orchestrator::{
     reap_old_proofs, Clock, DispatchEvent, Orchestrator, SystemClock, TrustClient, X0xdTrustClient,
@@ -21,7 +25,7 @@ use x0x_symphony_orchestrator::{
 };
 use x0x_symphony_signing::{SigningClient, SigningPolicy, TrustedKeyResolver, X0xdClient};
 use x0x_symphony_tracker_x0x_crdt::{WorkerViewProvider, X0xCrdtTracker};
-use x0x_symphony_workspace::{Config as WorkspaceConfig, Manager};
+use x0x_symphony_workspace::Manager;
 
 #[derive(Debug, Parser)]
 #[command(name = "x0x-symphonyd")]
@@ -86,7 +90,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         worker_view_provider,
     )?;
     let workspace = Arc::new(
-        Manager::new(WorkspaceConfig::new(workflow.workspace.root.clone()))
+        workspace_manager(&workflow.workspace, &data_dir)
             .context("failed to initialize workspace manager")?,
     );
     let orchestrator_config = workflow

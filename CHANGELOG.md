@@ -15,6 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports whether everything is gone. Agents are defined by the machine's owner
   in `agents.yaml`; a workflow can only name one. When a turn fails because the
   model does not exist, the result says so and names those on offer. See ADR-0007.
+- A job can start from a copy of a project on this machine, uncommitted work
+  included, instead of an empty folder. The owner lists `projects` in
+  `agents.yaml`, and a workflow names one with `workspace.project`. The project
+  itself is only read. Files that git ignores, untracked files with well-known
+  secret names or above 10 MB, and other repositories stay behind. On APFS the
+  copy shares its data with the original.
+- For such a job, a handoff lists every file that differs from the start,
+  including new, committed and hidden ones. `WorkspaceHandle::start_commit` is
+  new.
 - `x0x-symphony agents` lists the agents and local model servers on this
   machine.
 - `saorsa_sandbox::StrictPolicy` and `ConfinedChild`.

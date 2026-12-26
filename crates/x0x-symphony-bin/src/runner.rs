@@ -10,6 +10,9 @@ use x0x_symphony_core::{
 };
 use x0x_symphony_runner_agent::{AgentRunner, AgentsConfig};
 use x0x_symphony_runner_shell::{RunnerSpec, ShellRunner};
+use x0x_symphony_workspace::{Config, Manager, Project};
+
+use crate::config::WorkspaceConfig;
 
 /// Either runner, chosen by `runner.kind`. One never stands in for the other.
 #[non_exhaustive]
@@ -128,6 +131,26 @@ impl ConfiguredRunner {
     }
 }
 
+/// Build the workspace manager. Like the agents, the project comes from the
+/// owner's file in `data_dir`; a workflow only names it.
+///
+/// # Errors
+///
+/// Returns an error when the root cannot be used, when the owner has no such
+/// project, or when it cannot be copied.
+pub fn workspace_manager(
+    workspace: &WorkspaceConfig,
+    data_dir: &Path,
+) -> x0x_symphony_core::Result<Manager> {
+    let mut config = Config::new(&workspace.root);
+    if let Some(name) = &workspace.project {
+        let owner = AgentsConfig::load(data_dir)?;
+        let project = owner.project(name)?;
+        config = config.with_project(Project::new(&project.folder, project.history));
+    }
+    Manager::new(config).map_err(|error| SymphonyError::Workspace(error.to_string()))
+}
+
 #[async_trait]
 impl Runner for ConfiguredRunner {
     fn name(&self) -> &'static str {
@@ -173,6 +196,35 @@ impl Runner for ConfiguredRunner {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_owner_says_where_a_project_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = dir.path().join("app");
+        let made = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&app)
+            .status();
+        assert!(made.expect("git").success());
+        std::fs::write(
+            dir.path().join("agents.yaml"),
+            format!("projects: {{app: {{folder: {app:?}}}}}"),
+        )
+        .expect("owner file");
+        let manager = |project: Option<&str>| {
+            let workspace = WorkspaceConfig {
+                root: dir.path().join("jobs"),
+                project: project.map(str::to_owned),
+            };
+            workspace_manager(&workspace, dir.path())
+        };
+        assert!(manager(None).is_ok());
+        assert!(manager(Some("app")).is_ok());
+        for unknown in ["other", "", app.to_str().expect("path")] {
+            let error = manager(Some(unknown)).expect_err("not the owner's");
+            assert!(error.to_string().contains("known: app"), "{error}");
+        }
+    }
 
     #[test]
     fn an_agent_block_is_never_run_as_a_shell_command() {

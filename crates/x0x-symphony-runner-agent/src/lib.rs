@@ -16,7 +16,7 @@ pub mod permission;
 mod runner;
 mod session;
 
-pub use config::{AgentSpec, AgentsConfig};
+pub use config::{AgentSpec, AgentsConfig, ProjectSpec};
 pub use credential::SignIn;
 pub use error::{Error, Result};
 pub use runner::AgentRunner;
