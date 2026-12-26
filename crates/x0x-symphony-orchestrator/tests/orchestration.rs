@@ -35,8 +35,8 @@ use x0x_symphony_core::{
 };
 use x0x_symphony_orchestrator::{
     dispatch::Resolution, is_fresh_self, retry::RetryPolicy, Clock, Config, DispatchEvent,
-    ManualClock, NetworkDispatchPolicy, Orchestrator, SystemClock, TrustClient, TrustLevel,
-    DISPATCH_EVENT_CHANNEL_CAPACITY,
+    ManualClock, NetworkDispatchPolicy, Orchestrator, PromptTemplate, SystemClock, TrustClient,
+    TrustLevel, DISPATCH_EVENT_CHANNEL_CAPACITY,
 };
 use x0x_symphony_signing::{
     AgentInfo, SignResponse, SigningClient, SigningError, TrustedKeyResolver, VerifyOutcome,
@@ -5176,6 +5176,77 @@ async fn budget_slot_released_on_workspace_create_error() -> Result<(), Box<dyn 
         second.is_some(),
         "budget slot must be released on the error path"
     );
+    Ok(())
+}
+
+/// At each attempt, and the last prompt is kept with the proof.
+#[tokio::test]
+async fn an_agent_is_told_what_the_workflow_says() -> Result<(), Box<dyn Error>> {
+    #[derive(Default)]
+    struct Listener(Mutex<Vec<String>>);
+    #[async_trait]
+    impl Runner for Listener {
+        fn name(&self) -> &'static str {
+            "listener"
+        }
+        fn capabilities(&self) -> &RunnerCapabilities {
+            static CAPS: std::sync::OnceLock<RunnerCapabilities> = std::sync::OnceLock::new();
+            CAPS.get_or_init(|| RunnerCapabilities::new("listener"))
+        }
+        async fn start_session(&self, ctx: SessionContext) -> CoreResult<SessionHandle> {
+            let id = SessionId::new("listening");
+            Ok(SessionHandle::new(id, ctx.workspace_path, "now"))
+        }
+        async fn run_turn(&self, _: &mut SessionHandle, told: Prompt) -> CoreResult<TurnOutcome> {
+            let mut all = guard(&self.0);
+            all.push(told.as_str().to_owned());
+            let status = match all.len() {
+                1 => TurnStatus::Failed,
+                _ => TurnStatus::Succeeded,
+            };
+            Ok(TurnOutcome::new(status, UsageReport::new()))
+        }
+        fn stream_events(&self, _: &SessionHandle) -> EventStream {
+            Box::pin(stream::empty::<RunnerEvent>())
+        }
+        async fn stop_session(&self, _: SessionHandle) -> CoreResult<UsageReport> {
+            Ok(UsageReport::new())
+        }
+    }
+    let tmp = TempDir::new()?;
+    let mut issue = make_issue("XSY-9501", "todo")?;
+    issue.title = "Fix the clock".to_owned();
+    issue.description = String::new();
+    let tracker = Arc::new(StubTracker::with(vec![issue]));
+    let runner = Arc::new(Listener::default());
+    let workspace = Arc::new(StubWorkspace {
+        root: tmp.path().to_path_buf(),
+        ..StubWorkspace::default()
+    });
+    let config = Config::builder(agent()?)
+        .active_states(vec![state("todo")?])
+        .retry(fast_retry(3))
+        .prompt(PromptTemplate::parse(
+            "Be careful.\n\n{{ issue.title }} ({{ attempt }})\n{{ issue.description }}\n",
+        )?)
+        .proofs_dir(tmp.path().join("proofs"))
+        .build();
+    let orc = orc(tracker, Arc::clone(&runner), workspace, sysclock(), config);
+    let claim = orc.claim_next().await?.ok_or("a claim")?;
+    assert_eq!(orc.run_claim(claim).await?, Resolution::Completed);
+    let told = guard(&runner.0).clone();
+    assert_eq!(
+        told,
+        [
+            "Be careful.\n\nFix the clock (1)",
+            "Be careful.\n\nFix the clock (2)"
+        ]
+    );
+    let run = std::fs::read_dir(tmp.path().join("proofs/XSY-9501"))?
+        .next()
+        .ok_or("a proof")??;
+    let kept = std::fs::read_to_string(run.path().join("prompt.md"))?;
+    assert_eq!(kept, told[1], "its owner can read what it was told");
     Ok(())
 }
 

@@ -24,6 +24,7 @@ pub mod concurrency;
 pub mod dispatch;
 pub mod error;
 pub mod orphans;
+mod prompt;
 mod proofs;
 pub mod reaper;
 pub mod reconcile;
@@ -56,6 +57,7 @@ pub enum DispatchEvent {
 
 pub use error::{Error, Result};
 pub use orphans::{OrphanSweepSummary, QuarantinedOrphan, RefusedOrphan};
+pub use prompt::PromptTemplate;
 pub use reaper::{reap_old_proofs, ReapReport};
 pub use reconcile::{classify, is_fresh_self, parse_heartbeat, ClaimStance, ReconcileSummary};
 pub use retry::RetryPolicy;
@@ -159,6 +161,8 @@ pub struct Config {
     pub retention: RetentionPolicy,
     /// Validation commands recorded in successful handoffs.
     pub validation_commands: Vec<String>,
+    /// What agents are told.
+    pub prompt: PromptTemplate,
     /// Claim heartbeat TTL; a claim older than this is stale.
     pub claim_ttl: chrono::Duration,
     /// Minimum trust level required for network-sourced issue dispatch.
@@ -192,6 +196,7 @@ impl Config {
             proofs_dir: PathBuf::from("proofs"),
             retention: RetentionPolicy::default(),
             validation_commands: Vec::new(),
+            prompt: PromptTemplate::default(),
             claim_ttl: chrono::Duration::minutes(30),
             required_trust: TrustLevel::Trusted,
             network_dispatch: NetworkDispatchPolicy::Off,
@@ -234,6 +239,7 @@ pub struct ConfigBuilder {
     proofs_dir: PathBuf,
     retention: RetentionPolicy,
     validation_commands: Vec<String>,
+    prompt: PromptTemplate,
     claim_ttl: chrono::Duration,
     required_trust: TrustLevel,
     network_dispatch: NetworkDispatchPolicy,
@@ -307,6 +313,12 @@ impl ConfigBuilder {
         self.validation_commands = commands.into_iter().map(Into::into).collect();
         self
     }
+    /// Set what agents are told. Without it, that is the title and description.
+    #[must_use]
+    pub fn prompt(mut self, prompt: PromptTemplate) -> Self {
+        self.prompt = prompt;
+        self
+    }
     /// Override the claim TTL.
     #[must_use]
     pub fn claim_ttl(mut self, ttl: chrono::Duration) -> Self {
@@ -358,6 +370,7 @@ impl ConfigBuilder {
             proofs_dir: self.proofs_dir,
             retention: self.retention,
             validation_commands: self.validation_commands,
+            prompt: self.prompt,
             claim_ttl: self.claim_ttl,
             required_trust: self.required_trust,
             network_dispatch: self.network_dispatch,

@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** the text below the YAML of a workflow is checked when it loads. An
+  unknown `{{ name }}` is an error, and so are `issue.labels` and `issue.url`,
+  which a task's signature does not cover.
 - **Breaking:** a workflow says who can read its project. Name a private x0x
   group in `tracker.group`, or set `tracker.public: true`. With neither, or with
   a group that is not private, the daemon does not start. See "Who can read a
@@ -63,6 +66,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agents get the text below the YAML of a workflow, with the names filled in, as
+  the documentation says. They got only the task's description, so a task with
+  just a title asked for nothing and still ended in review. The prompt is kept as
+  `prompt.md` with the proof.
 - `x0x-symphonyd` no longer ends when `x0xd` cannot be reached for a while, for
   example during a restart or an upgrade. It waits, and hands over finished work
   when `x0xd` is back. If another agent has taken the issue over by then, the

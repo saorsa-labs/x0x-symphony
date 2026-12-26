@@ -130,8 +130,6 @@ The Symphony workspace root for this issue contains:
 
 - State: `{{ issue.state }}`
 - Priority: `{{ issue.priority }}`
-- Labels: `{{ issue.labels }}`
-- URL/source: `{{ issue.url }}`
 - Attempt: `{{ attempt }}`
 
 Description:
@@ -146,8 +144,6 @@ Before editing code:
 2. Read `x0x-symphony/AGENTS.md`.
 3. Read `x0x-symphony/docs/design/symphony.md`.
 4. Read any ADR or module directly relevant to the issue.
-5. Check `x0x-symphony/issues/schema.md` so issue updates stay
-   machine-readable.
 
 ## Project rules
 
@@ -176,23 +172,13 @@ just fmt-check
 ```
 
 If a check cannot run because of missing local dependencies, credentials,
-or host limits, record that explicitly in the handoff.
+or host limits, say so in your final response.
 
-## Issue database handoff
+## Handoff
 
-The canonical bootstrap issue database is `x0x-symphony/issues/issues.jsonl`.
-
-When you finish useful work:
-
-1. Update the issue record for `{{ issue.identifier }}`.
-2. Set `state` to `review` for human review, or leave it active if more
-   agent work is required.
-3. Update `updated_at`.
-4. Add a `handoff` object with `summary`, `files_changed`, `validation`,
-   `follow_up`. If proof artefacts exceed a few KiB, write them to
-   `proofs/{{ issue.identifier }}/<utc-timestamp>/` and reference via
-   `handoff.proofs_dir`.
-5. Do not mark the issue `done`; humans close issues after review.
+Symphony moves the issue to review when you finish, and keeps your output with the
+proof. Do not edit `x0x-symphony/issues/issues.jsonl` or write proofs, even if
+another file says so.
 
 ## Final response
 
