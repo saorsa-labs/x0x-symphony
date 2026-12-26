@@ -2639,6 +2639,8 @@ version = "0.2.0"
 dependencies = [
  "async-trait",
  "nix",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",

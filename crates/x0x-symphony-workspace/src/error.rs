@@ -53,6 +53,20 @@ pub enum Error {
         reason: String,
     },
 
+    /// Finished work cannot be shown or kept as things are now.
+    #[error("{0}")]
+    Work(String),
+
+    /// Saved work could not be read or written.
+    #[error("saved work in {path}: {source}", path = .path.display())]
+    SavedWork {
+        /// The file or folder.
+        path: PathBuf,
+        /// Underlying I/O failure.
+        #[source]
+        source: io::Error,
+    },
+
     /// Keeping a job's start commit failed.
     #[error("failed to keep the start of a job in {path}: {source}", path = .path.display())]
     StartRecord {

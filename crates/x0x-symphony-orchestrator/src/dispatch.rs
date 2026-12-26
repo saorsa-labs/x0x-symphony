@@ -10,7 +10,9 @@
 //! and registers the claim as in-flight (done by [`Orchestrator::claim_next`]
 //! and the resume path). `run_claim` releases that slot on every exit path.
 
-use std::{future::Future, path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet, future::Future, path::Path, process::Stdio, sync::Arc, time::Duration,
+};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use tokio::process::Command;
@@ -19,11 +21,11 @@ use tokio::time::{sleep, timeout};
 use tracing::warn;
 use x0x_symphony_core::{
     approval_decision, content_hash, sha256_hex, AgentId, ApprovalConsumed, ApprovalDecision,
-    ApprovalEvent, ApprovalState, ApprovalValidity, Claim, Handoff, HookEnv, HookName, HookOutcome,
-    HookStatus, Issue, IssueId, IssueSource, Prompt, ReleaseReason, ReleaseReasonCode, Runner,
-    SessionContext, SignatureEnvelope, SignatureProvenance, SymphonyError, Tracker, TurnStatus,
-    ValidationResult, ValidationStatus, Workspace, WorkspaceHandle, APPROVAL_CONSUMED_CONTEXT,
-    APPROVAL_CONTEXT, SIGN_ALGORITHM,
+    ApprovalEvent, ApprovalState, ApprovalValidity, Claim, FinishedWork, Handoff, HookEnv,
+    HookName, HookOutcome, HookStatus, Issue, IssueId, IssueSource, Prompt, ReleaseReason,
+    ReleaseReasonCode, Runner, SessionContext, SignatureEnvelope, SignatureProvenance,
+    SymphonyError, Tracker, TurnStatus, ValidationResult, ValidationStatus, Workspace,
+    WorkspaceHandle, APPROVAL_CONSUMED_CONTEXT, APPROVAL_CONTEXT, SIGN_ALGORITHM,
 };
 use x0x_symphony_signing::{SigningClient, SigningError, TrustedKeyResolver, VerifyOutcome};
 
@@ -278,6 +280,23 @@ fn failed_attempt(issue: &Issue, proof: &ProofRun, error: &Error) -> Result<Atte
     }))
 }
 
+/// Whether saving finished work went well. The proof says so if not.
+fn was_saved(
+    handle: &WorkspaceHandle,
+    proof: &ProofRun,
+    result: x0x_symphony_core::Result<()>,
+) -> bool {
+    let Err(error) = result else {
+        return true;
+    };
+    let issue_id = handle.issue_id.as_str();
+    warn!(issue_id, %error, "finished work was not saved; its workspace is kept");
+    if let Err(error) = proof.record_unsaved_work(&error.to_string()) {
+        warn!(issue_id, %error, "the proof does not say that work was not saved");
+    }
+    false
+}
+
 /// Whether the issue went to review with a handoff that is known to come from
 /// the owner of `claim`.
 fn was_handed_off_by(issue: &Issue, claim: &Claim) -> bool {
@@ -362,14 +381,15 @@ const VALIDATION_TIMEOUT: Duration = Duration::from_hours(1);
 /// The agent can write inside `.git`, so this trusts nothing there that could
 /// hide a change: not the index, replaced commits, or `.git/info/exclude`. What
 /// it committed counts too, even if a `.gitignore` names it.
+///
+/// Each name ends with a NUL, and one can come more than once.
 const CHANGED_SINCE: &str = r#"
 own=$(mktemp -d "${TMPDIR:-/tmp}/changed.XXXXXX") || exit
 export GIT_INDEX_FILE="$own/index" GIT_NO_REPLACE_OBJECTS=1
-git read-tree "$1" && {
-    git diff --name-only "$1" &&
-    git diff --name-only "$1" HEAD &&
-    git ls-files --others --exclude-per-directory=.gitignore
-} > "$own/files" && sort -u "$own/files"
+git read-tree "$1" &&
+    git diff --name-only -z "$1" &&
+    git diff --name-only -z "$1" HEAD &&
+    git ls-files --others --exclude-per-directory=.gitignore -z
 result=$?
 rm -rf "$own"
 exit $result
@@ -378,10 +398,11 @@ exit $result
 async fn changed_files(runner: &impl Runner, workspace: &WorkspaceHandle) -> Result<Vec<String>> {
     let command = match &workspace.start_commit {
         Some(start) => vec!["sh", "-c", CHANGED_SINCE, "sh", start],
-        None => vec!["git", "diff", "--name-only"],
+        None => vec!["git", "diff", "--name-only", "-z"],
     };
-    match output_of(runner, &workspace.path, &command).await? {
-        Ok(names) => Ok(file_names(&names)),
+    let names = output_of(runner, &workspace.path, &command).await?;
+    match names.and_then(|names| file_names(&names)) {
+        Ok(names) => Ok(names),
         // The repository was fine when the job started, so the work broke it.
         // "Nothing changed" would be wrong.
         Err(problem) if workspace.start_commit.is_some() => Err(Error::Core(
@@ -442,12 +463,15 @@ async fn output_of(
     })
 }
 
-fn file_names(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
+/// Split a list in which each name ends with a NUL. A runner cuts output that
+/// is too long, and then the end is missing.
+fn file_names(text: &str) -> std::result::Result<Vec<String>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = text.strip_suffix('\0').ok_or("the list is not complete")?;
+    let names: BTreeSet<&str> = names.split('\0').collect();
+    Ok(names.into_iter().map(ToOwned::to_owned).collect())
 }
 
 /// What checking finished work showed.
@@ -753,8 +777,9 @@ where
             match outcome.status {
                 TurnStatus::Succeeded => {
                     let handoff = self.build_success_handoff(&proof, attempts, &outcome, checks);
-                    guard.cancel_heartbeat();
-                    let resolution = self.hand_over(claim, &handle, handoff, &mut proof).await?;
+                    let resolution = self
+                        .hand_over(&mut guard, &issue, &handle, &outcome, handoff, &mut proof)
+                        .await?;
                     proof.finish(exit_code, self.clock.now())?;
                     return Ok(resolution);
                 }
@@ -788,23 +813,54 @@ where
         }
     }
 
-    /// Hand finished work over, unless the claim ended in the meantime.
+    /// Hand finished work over, unless the claim ended in the meantime. The
+    /// workspace stays if it may hold the only copy of the work.
     async fn hand_over(
         &self,
-        claim: &Claim,
+        guard: &mut HeldClaim<'_, T, R, W>,
+        issue: &Issue,
         handle: &WorkspaceHandle,
+        outcome: &CompletedTurn,
         handoff: Handoff,
         proof: &mut ProofRun,
     ) -> Result<Resolution> {
+        let claim = guard.claim;
+        let work = FinishedWork {
+            title: issue.title.clone(),
+            agent: proof.agent().to_owned(),
+            summary: outcome.summary.clone(),
+            files: handoff.files_changed.clone(),
+        };
+        let from_project = handle.start_commit.is_some();
+        let mut is_saved = true;
+        if from_project {
+            // This can take a while, so the claim must not go stale meanwhile.
+            let saved = self.workspace.save_work(handle, work).await;
+            is_saved = was_saved(handle, proof, saved);
+        }
+        guard.cancel_heartbeat();
         let ended = self
             .end_claim(claim, || self.tracker.handoff(claim, handoff.clone()))
-            .await?;
-        if ended.is_some_and(|issue| !was_handed_off_by(&issue, claim)) {
+            .await;
+        // After an error the handoff may have gone through all the same.
+        let handed_over = ended.as_ref().ok().map(|issue| {
+            issue
+                .as_ref()
+                .is_none_or(|issue| was_handed_off_by(issue, claim))
+        });
+        if from_project && is_saved {
+            let settled = self.workspace.settle_work(handle, handed_over).await;
+            is_saved = was_saved(handle, proof, settled);
+        }
+        ended?;
+        if handed_over == Some(false) {
             return Ok(Resolution::ClaimLost);
         }
         self.runner.job_done(&handle.issue_id).await;
-        self.cleanup_if_terminal(claim, handle, "review", proof)
-            .await?;
+        if is_saved {
+            self.cleanup_if_terminal(claim, handle, "review", proof)
+                .await?;
+        }
         Ok(Resolution::Completed)
     }
 
@@ -1819,5 +1875,20 @@ where
             .claim(id, &self.config.agent_id)
             .await
             .map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_names;
+
+    #[test]
+    fn file_names_are_exact_and_a_cut_list_is_refused() {
+        assert_eq!(file_names(""), Ok(Vec::new()));
+        assert_eq!(
+            file_names("b\0 a \0two\nlines\0b\0"),
+            Ok([" a ", "b", "two\nlines"].map(str::to_owned).to_vec())
+        );
+        assert!(file_names("a\0b").is_err());
     }
 }

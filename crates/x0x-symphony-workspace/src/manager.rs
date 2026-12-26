@@ -23,8 +23,8 @@ use tokio::{
 };
 use tracing::warn;
 use x0x_symphony_core::{
-    Hook, HookEnv, HookOutcome, HookStatus, Issue, IssueId, IssueState, RefusedWorkspace,
-    SymphonyError, Workspace, WorkspaceHandle, WorkspaceScan,
+    FinishedWork, Hook, HookEnv, HookOutcome, HookStatus, Issue, IssueId, IssueState,
+    RefusedWorkspace, SymphonyError, Workspace, WorkspaceHandle, WorkspaceScan,
 };
 
 use crate::{
@@ -33,7 +33,8 @@ use crate::{
         validate_existing_workspace_path,
     },
     error::{Error, Result},
-    project::Project,
+    project::{Project, Start},
+    results::Results,
 };
 
 const DEFAULT_HOOK_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
@@ -57,6 +58,7 @@ pub struct Config {
     sensitive_env_allowlist: BTreeSet<String>,
     hook_output_limit_bytes: usize,
     project: Option<Project>,
+    results: Option<PathBuf>,
 }
 
 impl Config {
@@ -68,6 +70,7 @@ impl Config {
             sensitive_env_allowlist: BTreeSet::new(),
             hook_output_limit_bytes: DEFAULT_HOOK_OUTPUT_LIMIT_BYTES,
             project: None,
+            results: None,
         }
     }
 
@@ -106,6 +109,14 @@ impl Config {
         self
     }
 
+    /// Save finished work in `folder`, until the owner keeps or discards it.
+    /// This needs a project.
+    #[must_use]
+    pub fn with_results(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.results = Some(folder.into());
+        self
+    }
+
     /// Override the per-stream hook output capture limit.
     #[must_use]
     pub const fn with_hook_output_limit_bytes(mut self, limit: usize) -> Self {
@@ -134,6 +145,7 @@ pub enum CleanupDecision {
 pub struct Manager {
     config: Config,
     root: PathBuf,
+    results: Option<Results>,
 }
 
 impl Manager {
@@ -152,7 +164,40 @@ impl Manager {
             config.project = Some(project.checked(&root)?);
         }
         warn_if_broader_workspace_root_permissions(&root);
-        Ok(Self { config, root })
+        let results = config
+            .results
+            .as_ref()
+            .zip(config.project.clone())
+            .map(|(folder, project)| Results::new(folder, project));
+        Ok(Self {
+            config,
+            root,
+            results,
+        })
+    }
+
+    /// Finished work, if it is saved outside the workspaces.
+    #[must_use]
+    pub fn results(&self) -> Option<Results> {
+        self.results.clone()
+    }
+
+    /// Save finished work outside the workspace. Does nothing for a workspace
+    /// that did not start from a project.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the workspace holds the only copy.
+    pub fn save_work(&self, handle: &WorkspaceHandle, work: FinishedWork) -> Result<()> {
+        let Some(results) = &self.results else {
+            return Ok(());
+        };
+        let path = self.validate_handle(handle)?;
+        let record = self.root.join(STARTS_DIR).join(file_name_utf8(&path)?);
+        match read_start(&record)? {
+            Some(start) => results.save(&handle.issue_id, &path, &start, work),
+            None => Ok(()),
+        }
     }
 
     /// Return the canonical workspace root.
@@ -202,7 +247,9 @@ impl Manager {
             _ => self.create_or_reuse_directory(&path)?,
         };
         let mut handle = WorkspaceHandle::new(issue.id.clone(), canonical_path, created_now);
-        handle.start_commit = read_start(&record)?;
+        // Older versions wrote only the commit.
+        handle.start_commit = read_start(&record)?
+            .map(|text| serde_json::from_str(&text).map_or(text, |start: Start| start.commit));
         Ok(handle)
     }
 
@@ -216,11 +263,13 @@ impl Manager {
             path: staging.clone(),
             source,
         })?;
-        let made = project.copy_into(&staging).and_then(|commit| {
-            fs::write(record, commit).map_err(|source| Error::StartRecord {
-                path: record.to_path_buf(),
-                source,
-            })?;
+        let made = project.copy_into(&staging).and_then(|start| {
+            let text = serde_json::to_vec(&start).map_err(io::Error::from);
+            text.and_then(|text| fs::write(record, text))
+                .map_err(|source| Error::StartRecord {
+                    path: record.to_path_buf(),
+                    source,
+                })?;
             fs::rename(&staging, path).map_err(|source| Error::MoveDir {
                 from: staging.clone(),
                 to: path.to_path_buf(),
@@ -828,13 +877,13 @@ fn create_dir_all_private(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_dir_private(path: &Path) -> io::Result<()> {
+pub(crate) fn create_dir_private(path: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.mode(WORKSPACE_DIR_MODE).create(path)
 }
 
 #[cfg(not(unix))]
-fn create_dir_private(path: &Path) -> io::Result<()> {
+pub(crate) fn create_dir_private(path: &Path) -> io::Result<()> {
     // Non-Unix platforms inherit directory ACLs from the parent; the standard
     // library has no portable equivalent of Unix 0o700 mode bits.
     fs::create_dir(path)
@@ -888,10 +937,7 @@ impl Workspace for Manager {
         let manager = self.clone();
         let issue = issue.clone();
         // Copying a project can take seconds.
-        tokio::task::spawn_blocking(move || manager.create_for_issue(&issue))
-            .await
-            .map_err(|error| SymphonyError::Workspace(error.to_string()))?
-            .map_err(Error::into_core)
+        blocking(move || manager.create_for_issue(&issue)).await
     }
 
     async fn run_hook(&self, hook: &Hook, env: &HookEnv) -> x0x_symphony_core::Result<HookOutcome> {
@@ -924,11 +970,42 @@ impl Workspace for Manager {
             .map_err(Error::into_core)
     }
 
+    async fn save_work(
+        &self,
+        handle: &WorkspaceHandle,
+        work: FinishedWork,
+    ) -> x0x_symphony_core::Result<()> {
+        let manager = self.clone();
+        let handle = handle.clone();
+        blocking(move || Manager::save_work(&manager, &handle, work)).await
+    }
+
+    async fn settle_work(
+        &self,
+        handle: &WorkspaceHandle,
+        handed_over: Option<bool>,
+    ) -> x0x_symphony_core::Result<()> {
+        let Some(results) = self.results.clone() else {
+            return Ok(());
+        };
+        let issue = handle.issue_id.clone();
+        blocking(move || results.settle(&issue, handed_over)).await
+    }
+
     async fn destroy(&self, handle: WorkspaceHandle) -> x0x_symphony_core::Result<()> {
         self.destroy_workspace(handle)
             .map(|_decision| ())
             .map_err(Error::into_core)
     }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> x0x_symphony_core::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| SymphonyError::Workspace(error.to_string()))?
+        .map_err(Error::into_core)
 }
 
 /// Remove `path` with `remove`, if it exists.
@@ -944,7 +1021,7 @@ fn remove_if_present(path: &Path, remove: fn(&Path) -> io::Result<()>) -> Result
 
 fn read_start(record: &Path) -> Result<Option<String>> {
     match fs::read_to_string(record) {
-        Ok(commit) => Ok(Some(commit)),
+        Ok(text) => Ok(Some(text)),
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(Error::StartRecord {
             path: record.to_path_buf(),

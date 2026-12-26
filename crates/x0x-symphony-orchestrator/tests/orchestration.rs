@@ -25,12 +25,13 @@ use futures_util::stream;
 use tempfile::TempDir;
 use x0x_symphony_core::{
     content_hash, AgentId, ApprovalConsumed, ApprovalEvent, ApprovalState, ApprovalVerdict,
-    CheckOutcome, Claim, EventStream, Handoff, Hook, HookEnv, HookOutcome, HookStatus, Issue,
-    IssueId, IssueState, LifecycleHooks, PollContext, Prompt, ReleaseReason, ReleaseReasonCode,
-    Result as CoreResult, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind, SessionContext,
-    SessionHandle, SessionId, Shard, SignatureEnvelope, SignatureProvenance, SymphonyError,
-    Tracker, TurnOutcome, TurnStatus, UsageReport, ValidationStatus, Workspace, WorkspaceHandle,
-    APPROVAL_CONSUMED_CONTEXT, APPROVAL_CONTEXT, SIGN_ALGORITHM,
+    CheckOutcome, Claim, EventStream, FinishedWork, Handoff, Hook, HookEnv, HookOutcome,
+    HookStatus, Issue, IssueId, IssueState, LifecycleHooks, PollContext, Prompt, ReleaseReason,
+    ReleaseReasonCode, Result as CoreResult, Runner, RunnerCapabilities, RunnerEvent,
+    RunnerEventKind, SessionContext, SessionHandle, SessionId, Shard, SignatureEnvelope,
+    SignatureProvenance, SymphonyError, Tracker, TurnOutcome, TurnStatus, UsageReport,
+    ValidationStatus, Workspace, WorkspaceHandle, APPROVAL_CONSUMED_CONTEXT, APPROVAL_CONTEXT,
+    SIGN_ALGORITHM,
 };
 use x0x_symphony_orchestrator::{
     dispatch::Resolution, is_fresh_self, retry::RetryPolicy, Clock, Config, DispatchEvent,
@@ -565,7 +566,7 @@ impl Runner for CheckingRunner {
         }
         Ok(Some(CheckOutcome {
             exit_code: Some(if command[0] == "git" { 0 } else { 5 }),
-            stdout: "from-the-runner.txt\n".to_owned(),
+            stdout: "from-the-runner.txt\0".to_owned(),
         }))
     }
 }
@@ -1092,13 +1093,14 @@ impl x0x_symphony_core::Tracker for StubTracker {
     }
     async fn handoff(&self, claim: &Claim, handoff: Handoff) -> CoreResult<()> {
         let mut issues = lock(&self.issues)?;
-        if let Some(id) = &claim.issue_id {
-            if let Some(issue) = issues.iter_mut().find(|i| &i.id == id) {
-                issue.claim = None;
-                issue.handoff = Some(handoff.clone());
-                set_state(&mut *issue, "review")?;
-            }
-        }
+        let issue = issues
+            .iter_mut()
+            .find(|issue| issue.claim.as_ref().is_some_and(|now| now.by == claim.by))
+            .filter(|issue| Some(&issue.id) == claim.issue_id.as_ref())
+            .ok_or_else(|| SymphonyError::Tracker("not yours".into()))?;
+        issue.claim = None;
+        issue.handoff = Some(handoff.clone());
+        set_state(&mut *issue, "review")?;
         drop(issues);
         lock(&self.handoffs)?.push(handoff);
         Ok(())
@@ -1337,6 +1339,82 @@ fn project_workspaces(tmp: &TempDir) -> Result<Arc<Manager>, Box<dyn Error>> {
     let config =
         WorkspaceConfig::new(tmp.path().join("workspaces")).with_project(Project::new(project, 0));
     Ok(Arc::new(Manager::new(config)?))
+}
+
+/// What happens while [`SavingWorkspace`] saves work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Meanwhile {
+    Nothing,
+    /// Another agent takes the issue over.
+    TakenOver,
+    /// The tracker loses the issue, so the handoff is an error.
+    IssueGone,
+    /// The work cannot be saved.
+    SaveFails,
+    /// The saved work cannot be settled.
+    SettleFails,
+}
+
+/// Remembers what it was told to save.
+struct SavingWorkspace {
+    inner: Arc<Manager>,
+    tracker: Arc<StubTracker>,
+    meanwhile: Meanwhile,
+    saved: Mutex<Vec<FinishedWork>>,
+    settled: Mutex<Vec<Option<bool>>>,
+}
+
+#[async_trait]
+impl Workspace for SavingWorkspace {
+    fn root(&self) -> &Path {
+        self.inner.canonical_root()
+    }
+    async fn create(&self, issue: &Issue) -> CoreResult<WorkspaceHandle> {
+        Workspace::create(self.inner.as_ref(), issue).await
+    }
+    async fn run_hook(&self, _hook: &Hook, _env: &HookEnv) -> CoreResult<HookOutcome> {
+        Ok(HookOutcome::new(HookStatus::Succeeded))
+    }
+    async fn save_work(&self, _: &WorkspaceHandle, work: FinishedWork) -> CoreResult<()> {
+        assert!(guard(&self.tracker.handoffs).is_empty(), "saved too late");
+        guard(&self.saved).push(work);
+        let before = *guard(&self.tracker.heartbeats);
+        let heartbeat = async {
+            while *guard(&self.tracker.heartbeats) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        let kept_fresh = tokio::time::timeout(std::time::Duration::from_secs(30), heartbeat).await;
+        assert!(kept_fresh.is_ok(), "the claim goes stale meanwhile");
+        match self.meanwhile {
+            Meanwhile::Nothing | Meanwhile::SettleFails => {}
+            Meanwhile::TakenOver => {
+                let mut issues = guard(&self.tracker.issues);
+                for claim in issues.iter_mut().filter_map(|issue| issue.claim.as_mut()) {
+                    claim.by = AgentId::new("agent-b")?;
+                }
+            }
+            Meanwhile::IssueGone => guard(&self.tracker.issues).clear(),
+            Meanwhile::SaveFails => return Err(SymphonyError::Workspace("disk full".into())),
+        }
+        Ok(())
+    }
+    async fn settle_work(&self, _: &WorkspaceHandle, handed_over: Option<bool>) -> CoreResult<()> {
+        let handoffs = guard(&self.tracker.handoffs).len();
+        assert_eq!(
+            handoffs,
+            usize::from(handed_over == Some(true)),
+            "settled too early"
+        );
+        guard(&self.settled).push(handed_over);
+        if self.meanwhile == Meanwhile::SettleFails {
+            return Err(SymphonyError::Workspace("disk full".into()));
+        }
+        Ok(())
+    }
+    async fn destroy(&self, handle: WorkspaceHandle) -> CoreResult<()> {
+        self.inner.destroy(handle).await
+    }
 }
 
 /// Three attempts, and workspaces of blocked issues are not kept.
@@ -3560,6 +3638,42 @@ async fn handoff_files_changed_are_read_from_git_diff() -> Result<(), Box<dyn Er
 }
 
 #[tokio::test]
+async fn changed_files_keep_their_exact_names() -> Result<(), Box<dyn Error>> {
+    const OLD: &[&str] = &["an old one.txt", "größe.txt"];
+    const ALL: &[&str] = &[
+        " spaces around ",
+        "an old one.txt",
+        "back\\slash.txt",
+        "größe.txt",
+        "new-ü.txt",
+        "say \"hi\".txt",
+        "two\nlines.txt",
+    ];
+    let tmp = TempDir::new()?;
+    let workspace = project_workspaces(&tmp)?;
+    let project = tmp.path().join("project");
+    for name in OLD {
+        std::fs::write(project.join(name), "base")?;
+        run_git(&project, &["add", name])?;
+    }
+    run_git(&project, &["commit", "-m", "more"])?;
+    let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9512", "todo")?]));
+    let orc = orc(
+        Arc::clone(&tracker),
+        Arc::new(LimitedRunner::new(JobEnd::Success, ALL)),
+        workspace,
+        sysclock(),
+        limit_config(&tmp)?,
+    );
+
+    let resolution = orc.run_once().await?.ok_or("an issue should run")?;
+
+    assert_eq!(resolution, Resolution::Completed);
+    assert_eq!(guard(&tracker.handoffs)[0].files_changed, ALL);
+    Ok(())
+}
+
+#[tokio::test]
 async fn handoff_no_git_repo_uses_empty_files_changed() -> Result<(), Box<dyn Error>> {
     let tmp = TempDir::new()?;
     let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9511", "todo")?]));
@@ -4306,6 +4420,99 @@ async fn only_work_that_was_handed_over_is_done() -> Result<(), Box<dyn Error>> 
         );
         orc.run_once().await?.ok_or("an issue should run")?;
         assert_eq!(guard(&runner.done).len(), done, "{end:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn finished_work_is_saved_around_the_handoff() -> Result<(), Box<dyn Error>> {
+    // What the workspace is told about the handoff, and whether its folder
+    // stays although `review` is terminal.
+    let cases: [(_, &[Option<bool>], bool); 5] = [
+        (Meanwhile::Nothing, &[Some(true)], false),
+        (Meanwhile::TakenOver, &[Some(false)], true),
+        (Meanwhile::IssueGone, &[None], true),
+        (Meanwhile::SaveFails, &[], true),
+        (Meanwhile::SettleFails, &[Some(true)], true),
+    ];
+    for (meanwhile, settled, kept) in cases {
+        let tmp = TempDir::new()?;
+        let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9614", "todo")?]));
+        let workspace = Arc::new(SavingWorkspace {
+            inner: project_workspaces(&tmp)?,
+            tracker: Arc::clone(&tracker),
+            meanwhile,
+            saved: Mutex::default(),
+            settled: Mutex::default(),
+        });
+        let config = Config::builder(agent()?)
+            .active_states(vec![state("todo")?])
+            .terminal_states(vec![state("review")?])
+            .claim_ttl(chrono::Duration::milliseconds(40))
+            .proofs_dir(tmp.path().join("proofs"))
+            .build();
+        let orc = orc(
+            Arc::clone(&tracker),
+            Arc::new(LimitedRunner::new(JobEnd::Success, &["new.txt"])),
+            Arc::clone(&workspace),
+            sysclock(),
+            config,
+        );
+
+        let result = orc.run_once().await;
+
+        match meanwhile {
+            Meanwhile::TakenOver => assert_eq!(result?, Some(Resolution::ClaimLost)),
+            Meanwhile::IssueGone => assert!(result.is_err()),
+            _ => {
+                assert_eq!(result?, Some(Resolution::Completed), "{meanwhile:?}");
+                assert_eq!(guard(&tracker.issues)[0].state, state("review")?);
+            }
+        }
+        let work = FinishedWork {
+            title: "test issue".to_owned(),
+            agent: "limited".to_owned(),
+            summary: Some(LIMIT.to_owned()),
+            files: vec!["new.txt".to_owned()],
+        };
+        assert_eq!(*guard(&workspace.saved), [work], "{meanwhile:?}");
+        assert_eq!(*guard(&workspace.settled), settled, "{meanwhile:?}");
+        let copy = workspace.inner.issue_path("XSY-9614")?;
+        assert_eq!(copy.join("new.txt").exists(), kept, "{meanwhile:?}");
+
+        let run_dir = only_proof_run(&tmp.path().join("proofs"), "XSY-9614")?;
+        let log = std::fs::read_to_string(run_dir.join("stderr.log"))?;
+        let fails = matches!(meanwhile, Meanwhile::SaveFails | Meanwhile::SettleFails);
+        assert_eq!(log.contains("[work-not-saved]"), fails, "{log}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_finished_work_is_saved() -> Result<(), Box<dyn Error>> {
+    for end in [JobEnd::Failure, JobEnd::Limit] {
+        let tmp = TempDir::new()?;
+        let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9615", "todo")?]));
+        let workspace = Arc::new(SavingWorkspace {
+            inner: project_workspaces(&tmp)?,
+            tracker: Arc::clone(&tracker),
+            meanwhile: Meanwhile::Nothing,
+            saved: Mutex::default(),
+            settled: Mutex::default(),
+        });
+        let orc = orc(
+            tracker,
+            Arc::new(LimitedRunner::new(end, &["new.txt"])),
+            Arc::clone(&workspace),
+            sysclock(),
+            limit_config(&tmp)?,
+        );
+
+        let resolution = orc.run_once().await?.ok_or("an issue should run")?;
+
+        assert_eq!(resolution, Resolution::Blocked);
+        assert!(guard(&workspace.saved).is_empty(), "{end:?}");
+        assert!(guard(&workspace.settled).is_empty(), "{end:?}");
     }
     Ok(())
 }

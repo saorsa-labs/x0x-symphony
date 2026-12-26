@@ -10,11 +10,15 @@ use x0x_symphony_runner_agent::{
     discover::{installed_agents, local_model_servers, FoundAgent, FoundServer},
     AgentsConfig,
 };
+use x0x_symphony_workspace::{Kept, Review};
 
 use crate::{client, config::WorkflowConfig};
 
 /// Result alias for CLI dispatch.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// What an agent's longer text may contain besides printable characters.
+const LAYOUT: &[char] = &['\n', '\t'];
 
 /// Top-level `x0x-symphony` command line.
 #[derive(Clone, Debug, Parser)]
@@ -59,6 +63,21 @@ pub enum Commands {
     /// Let a job that stopped at its limit use as much again, and go on.
     Resume {
         /// Issue id of the paused job.
+        id: String,
+    },
+    /// Show the finished work of a job.
+    Review {
+        /// Issue id of the job.
+        id: String,
+    },
+    /// Put the finished work of a job on a new branch of your project.
+    Keep {
+        /// Issue id of the job.
+        id: String,
+    },
+    /// Throw the finished work of a job away.
+    Discard {
+        /// Issue id of the job.
         id: String,
     },
     /// Record a handoff for a claimed task.
@@ -267,6 +286,18 @@ async fn run_daemon_command(command_line: &CommandLine, command: &Commands) -> R
             let resumed = client.resume(id).await?;
             Ok(Output::success(format!("{} goes on\n", resumed.id)))
         }
+        Commands::Review { id } => {
+            let review = client.review(id).await;
+            work_output(review.map(|review| format_review(id, &review)))
+        }
+        Commands::Keep { id } => {
+            let kept = client.keep(id, None).await;
+            work_output(kept.map(|kept| format_kept(&kept)))
+        }
+        Commands::Discard { id } => {
+            let discarded = client.discard(id).await;
+            work_output(discarded.map(|_| "Thrown away.\n".to_owned()))
+        }
         Commands::Handoff { id, message, file } => {
             let response = client.handoff(id, message.clone(), file.clone()).await?;
             let line = if response.recorded {
@@ -339,6 +370,18 @@ fn approval_error_output(error: client::Error) -> Result<Output> {
             Ok(Output::failure(format_approval_conflict(&body)))
         }
         other => Err(other.into()),
+    }
+}
+
+/// The daemon's reason alone, as it can name an agent's files.
+fn work_output(text: client::Result<String>) -> Result<Output> {
+    match text {
+        Ok(text) => Ok(Output::success(text)),
+        Err(client::Error::Http { status, body }) => match daemon_error_detail(&body) {
+            Some(why) => Ok(Output::failure(format!("{}\n", printable(why.trim(), &[])))),
+            None => Err(client::Error::Http { status, body }.into()),
+        },
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -439,7 +482,10 @@ fn format_tasks(tasks: &[crate::api::Task]) -> String {
             .map_or_else(|| "p-".to_owned(), |value| format!("p{value}"));
         lines.push(format!(
             "- {} [{}] {} {}",
-            task.identifier, task.state, priority, task.title
+            printable(&task.identifier, &[]),
+            task.state,
+            priority,
+            printable(&task.title, &[])
         ));
     }
     join_lines(&lines)
@@ -452,20 +498,20 @@ fn format_task_detail(task: &Issue) -> String {
     let labels = if task.labels.is_empty() {
         "-".to_owned()
     } else {
-        task.labels.join(",")
+        printable(&task.labels.join(","), &[])
     };
     let mut lines = vec![
         "task:".to_owned(),
         format!("id: {}", task.id),
-        format!("identifier: {}", task.identifier),
-        format!("title: {}", task.title),
+        format!("identifier: {}", printable(&task.identifier, &[])),
+        format!("title: {}", printable(&task.title, &[])),
         format!("state: {}", task.state),
         format!("priority: {priority}"),
         format!("labels: {labels}"),
     ];
     let blocked = task.extra.get("blocked_reason");
     if let Some(why) = blocked.and_then(|reason| reason["message"].as_str()) {
-        lines.push(format!("blocked: {why}"));
+        lines.push(format!("blocked: {}", printable(why, &[])));
     }
     if let Some(claim) = &task.claim {
         lines.push(format!(
@@ -474,9 +520,89 @@ fn format_task_detail(task: &Issue) -> String {
         ));
     }
     if let Some(handoff) = &task.handoff {
-        lines.push(format!("handoff: {}", handoff.summary));
+        lines.push(format!("handoff: {}", printable(&handoff.summary, &[])));
     }
     join_lines(&lines)
+}
+
+fn format_review(id: &str, review: &Review) -> String {
+    let mut lines = vec![printable(&review.title, &[])];
+    let notes = review.notes.iter();
+    let notes = notes.map(|note| format!("Note: {}", printable(note, &[])));
+    if let Some(branch) = &review.branch {
+        lines.push(format!("Kept on branch {}.", printable(branch, &[])));
+        lines.extend(notes);
+        return join_lines(&lines);
+    }
+    lines.push(printable(&review.agent, &[]));
+    if let Some(summary) = &review.summary {
+        // Marked, or the agent could write lines that look like ours.
+        let summary = printable(summary, LAYOUT);
+        lines.extend(
+            summary
+                .trim_end()
+                .split('\n')
+                .map(|line| format!("> {line}")),
+        );
+    }
+    lines.push(match review.files.len() {
+        1 => "1 file changes:".to_owned(),
+        count => format!("{count} files change:"),
+    });
+    for file in &review.files {
+        let size = file.lines.map_or_else(
+            || "not text".to_owned(),
+            |(added, removed)| format!("+{added} -{removed}"),
+        );
+        lines.push(format!(
+            "  {}  {}  {size}",
+            printable(&file.change, &[]),
+            printable(&file.path, &[])
+        ));
+    }
+    lines.extend(notes);
+    let diff = printable(&review.diff, LAYOUT);
+    if !diff.is_empty() {
+        lines.push(diff.trim_end_matches('\n').to_owned());
+    }
+    if review.diff_cut {
+        lines.push("The rest of the changes is not shown here.".to_owned());
+    }
+    if !review.files.is_empty() {
+        lines.push(format!("Keep it on a new branch: x0x-symphony keep {id}"));
+    }
+    lines.push(format!("Throw it away: x0x-symphony discard {id}"));
+    join_lines(&lines)
+}
+
+fn format_kept(kept: &Kept) -> String {
+    let branch = printable(&kept.branch, &[]);
+    let files = match kept.files {
+        1 => "1 file".to_owned(),
+        count => format!("{count} files"),
+    };
+    format!(
+        "Kept on branch {branch} ({files}). Nothing else in your project changed. \
+         To take it over: git merge {branch}\n"
+    )
+}
+
+/// Text from somebody else without the characters that could change or reorder
+/// what the terminal shows. Of the control characters, only those in `keep` stay.
+fn printable(text: &str, keep: &[char]) -> String {
+    let harmless = |c: &char| {
+        let reorders = matches!(
+            c,
+            '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        );
+        keep.contains(c) || !(c.is_control() || reorders)
+    };
+    // Words on two lines stay two words.
+    let one_line = |c: char| match c {
+        '\n' | '\t' if !keep.contains(&c) => ' ',
+        _ => c,
+    };
+    text.chars().map(one_line).filter(harmless).collect()
 }
 
 fn format_workers(workers: &[WorkerCard]) -> String {
@@ -550,7 +676,7 @@ fn format_pending_approvals(pending: &[crate::api::PendingApproval]) -> String {
                 approval.state,
                 approval.signer_agent_id,
                 short_hash(&approval.content_hash),
-                approval.title
+                printable(&approval.title, &[])
             ));
         }
     }
@@ -668,4 +794,131 @@ fn ensure_trailing_newline(mut content: String) -> String {
         content.push('\n');
     }
     content
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use x0x_symphony_workspace::FileChange;
+
+    fn review() -> Review {
+        let file = |path: &str, change: &str, lines| FileChange {
+            path: path.to_owned(),
+            change: change.to_owned(),
+            lines,
+        };
+        Review {
+            title: "Fix\nit\u{1b}[2J".to_owned(),
+            agent: "gr\u{7}ok".to_owned(),
+            summary: Some("Done.\r\n0 files change:\u{202e}\n".to_owned()),
+            version: "v1".to_owned(),
+            files: vec![
+                file("src/a.rs", "changed", Some((3, 1))),
+                file("b\n  deleted  c\u{9b}", "added", None),
+            ],
+            diff: "+\tone\u{1b}[8m\n-two\u{2066}\n".to_owned(),
+            diff_cut: true,
+            notes: vec!["odd\nNote: \tfine".to_owned()],
+            branch: None,
+        }
+    }
+
+    #[test]
+    fn only_harmless_characters_are_printed() {
+        let hostile = "a\u{1b}\u{7f}\u{85}\u{9b}\r\0\n\t\u{061c}\u{200e}\u{200f}\
+                       \u{202a}\u{202e}\u{2066}\u{2069}é";
+        assert_eq!(printable(hostile, &[]), "a  é");
+        assert_eq!(printable(hostile, LAYOUT), "a\n\té");
+    }
+
+    #[test]
+    fn the_reason_of_a_blocked_task_stays_on_its_line() -> serde_json::Result<()> {
+        let task = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "id": "XSY-1",
+            "identifier": "XSY-1",
+            "title": "Fix it",
+            "description": "",
+            "priority": null,
+            "branch_name": null,
+            "url": null,
+            "state": "blocked",
+            "labels": [],
+            "blocked_by": [],
+            "created_at": "2026-07-03T00:00:00Z",
+            "updated_at": "2026-07-03T00:00:00Z",
+            "blocked_reason": {"code": "other", "message": "why\n\u{1b}[2Jclaim: me"},
+        }))?;
+        let detail = format_task_detail(&task);
+        assert!(
+            detail.ends_with("\nblocked: why [2Jclaim: me\n"),
+            "{detail}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_review_cannot_fake_lines() {
+        assert_eq!(
+            format_review("XSY-1", &review()),
+            concat!(
+                "Fix it[2J\n",
+                "grok\n",
+                "> Done.\n",
+                "> 0 files change:\n",
+                "2 files change:\n",
+                "  changed  src/a.rs  +3 -1\n",
+                "  added  b   deleted  c  not text\n",
+                "Note: odd Note:  fine\n",
+                "+\tone[8m\n",
+                "-two\n",
+                "The rest of the changes is not shown here.\n",
+                "Keep it on a new branch: x0x-symphony keep XSY-1\n",
+                "Throw it away: x0x-symphony discard XSY-1\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_short_review_leaves_out_what_is_not_there() {
+        let mut review = review();
+        review.summary = None;
+        review.files.truncate(1);
+        review.notes.clear();
+        review.diff.clear();
+        review.diff_cut = false;
+        assert_eq!(
+            format_review("XSY-1", &review),
+            concat!(
+                "Fix it[2J\n",
+                "grok\n",
+                "1 file changes:\n",
+                "  changed  src/a.rs  +3 -1\n",
+                "Keep it on a new branch: x0x-symphony keep XSY-1\n",
+                "Throw it away: x0x-symphony discard XSY-1\n",
+            )
+        );
+    }
+
+    #[test]
+    fn kept_work_names_its_branch() {
+        let mut review = review();
+        review.branch = Some("symphony/XSY-1".to_owned());
+        assert_eq!(
+            format_review("XSY-1", &review),
+            "Fix it[2J\nKept on branch symphony/XSY-1.\nNote: odd Note:  fine\n"
+        );
+        let kept = |files| {
+            format_kept(&Kept {
+                branch: "symphony/\u{8}XSY-1".to_owned(),
+                files,
+            })
+        };
+        assert_eq!(
+            kept(2),
+            "Kept on branch symphony/XSY-1 (2 files). Nothing else in your project changed. \
+             To take it over: git merge symphony/XSY-1\n"
+        );
+        assert!(kept(1).contains("(1 file)."));
+    }
 }
