@@ -245,6 +245,18 @@ impl<R: Runner> RunTurnExt for R {
     }
 }
 
+/// Turn a runner error into a failed attempt, with its reason in the proof
+/// folder: not every runner reports its errors as events.
+fn failed_attempt(issue: &Issue, proof: &ProofRun, error: &Error) -> Result<AttemptOutcome> {
+    warn!(issue_id = issue.id.as_str(), %error, "the runner could not run this issue");
+    let reason = error.to_string();
+    proof.record_failed_attempt(&reason)?;
+    Ok(AttemptOutcome::Completed(CompletedTurn {
+        status: TurnStatus::Failed,
+        summary: Some(reason),
+    }))
+}
+
 fn describe_hook_outcome(outcome: &HookOutcome) -> String {
     let status = match &outcome.status {
         HookStatus::Succeeded => "succeeded",
@@ -574,7 +586,7 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error`] when a tracker/runner/workspace call fails for reasons
+    /// Returns [`Error`] when a tracker/workspace call fails for reasons
     /// other than the run itself failing.
     pub async fn run_claim(&self, claim: x0x_symphony_core::Claim) -> Result<Resolution> {
         let mut guard = HeldClaim::new(self, &claim);
@@ -1352,6 +1364,8 @@ where
         handoff
     }
 
+    /// Run the issue once. An error from the runner is a failed attempt: it
+    /// concerns this issue, and the daemon has others to work on.
     async fn run_attempt(
         &self,
         claim: &Claim,
@@ -1360,13 +1374,14 @@ where
         workspace_path: &std::path::Path,
         proof: &mut ProofRun,
     ) -> Result<AttemptOutcome> {
-        let session = self
-            .runner
-            .start_session(SessionContext::new(
-                issue.clone(),
-                workspace_path.to_path_buf(),
-            ))
-            .await?;
+        let context = SessionContext::new(issue.clone(), workspace_path.to_path_buf());
+        let session = match self.runner.start_session(context).await {
+            Ok(session) => session,
+            Err(_) if self.is_shutdown() => {
+                return self.release_for_shutdown(claim, guard, proof).await;
+            }
+            Err(error) => return failed_attempt(issue, proof, &error.into()),
+        };
         let event_writer = proof.spawn_event_writer(
             self.runner.stream_events(&session),
             workspace_path.to_path_buf(),
@@ -1389,21 +1404,13 @@ where
             RunSelection::Shutdown(session) => {
                 let _ = self.stop_session(session).await;
                 join_event_writer(event_writer).await?;
-                guard.cancel_heartbeat();
-                self.tracker
-                    .release(
-                        claim,
-                        ReleaseReason::new(ReleaseReasonCode::Shutdown, "graceful shutdown"),
-                    )
-                    .await?;
-                proof.finish(1, self.clock.now())?;
-                return Ok(AttemptOutcome::ShutdownReleased);
+                return self.release_for_shutdown(claim, guard, proof).await;
             }
             RunSelection::Turn(Ok(outcome)) => outcome,
             RunSelection::Turn(Err(error)) => {
                 let _ = self.stop_session(stop_on_error).await;
                 join_event_writer(event_writer).await?;
-                return Err(error);
+                return failed_attempt(issue, proof, &error);
             }
         };
         let stopped = self.stop_session(outcome.session).await;
@@ -1419,6 +1426,23 @@ where
                 summary: Some(error),
             },
         }))
+    }
+
+    async fn release_for_shutdown(
+        &self,
+        claim: &Claim,
+        guard: &mut HeldClaim<'_, T, R, W>,
+        proof: &ProofRun,
+    ) -> Result<AttemptOutcome> {
+        guard.cancel_heartbeat();
+        self.tracker
+            .release(
+                claim,
+                ReleaseReason::new(ReleaseReasonCode::Shutdown, "graceful shutdown"),
+            )
+            .await?;
+        proof.finish(1, self.clock.now())?;
+        Ok(AttemptOutcome::ShutdownReleased)
     }
 
     async fn stop_session(

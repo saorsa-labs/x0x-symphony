@@ -569,6 +569,62 @@ impl Runner for CheckingRunner {
     }
 }
 
+/// Cannot run one of the issues and does the others.
+struct BrokenRunner {
+    broken: &'static str,
+    /// Whether the session does not even start.
+    at_start: bool,
+    stopped: Mutex<Vec<PathBuf>>,
+}
+
+impl BrokenRunner {
+    fn check(&self, workspace: &Path) -> CoreResult<()> {
+        if workspace.ends_with(self.broken) {
+            return Err(x0x_symphony_core::SymphonyError::Runner(
+                "Internal error".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Runner for BrokenRunner {
+    fn name(&self) -> &'static str {
+        "broken"
+    }
+
+    fn capabilities(&self) -> &RunnerCapabilities {
+        static CAPS: std::sync::OnceLock<RunnerCapabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| RunnerCapabilities::new("broken"))
+    }
+
+    async fn start_session(&self, ctx: SessionContext) -> CoreResult<SessionHandle> {
+        if self.at_start {
+            self.check(&ctx.workspace_path)?;
+        }
+        Ok(SessionHandle::new(
+            SessionId::new("broken-session"),
+            ctx.workspace_path,
+            "now",
+        ))
+    }
+
+    async fn run_turn(&self, sess: &mut SessionHandle, _prompt: Prompt) -> CoreResult<TurnOutcome> {
+        self.check(&sess.workspace_path)?;
+        Ok(TurnOutcome::new(TurnStatus::Succeeded, UsageReport::new()))
+    }
+
+    fn stream_events(&self, _sess: &SessionHandle) -> EventStream {
+        Box::pin(stream::empty::<RunnerEvent>())
+    }
+
+    async fn stop_session(&self, sess: SessionHandle) -> CoreResult<UsageReport> {
+        guard(&self.stopped).push(sess.workspace_path);
+        Ok(UsageReport::new())
+    }
+}
+
 fn init_tracked_git_repo(path: &Path) -> CoreResult<()> {
     run_git(path, &["init"])?;
     run_git(path, &["config", "user.email", "runner@example.invalid"])?;
@@ -3952,6 +4008,100 @@ async fn retry_exhaustion_moves_issue_to_blocked() -> Result<(), Box<dyn Error>>
         .and_then(|v| v.as_str())
         .ok_or("code field")?;
     assert_eq!(code, "retry_exhausted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_runner_error_blocks_its_issue_and_the_rest_go_on() -> Result<(), Box<dyn Error>> {
+    for at_start in [true, false] {
+        let tmp = TempDir::new()?;
+        let proofs_root = tmp.path().join("proofs");
+        let tracker = Arc::new(StubTracker::with(vec![
+            make_issue("XSY-9601", "todo")?,
+            make_issue("XSY-9602", "todo")?,
+        ]));
+        let runner = Arc::new(BrokenRunner {
+            broken: "XSY-9601",
+            at_start,
+            stopped: Mutex::default(),
+        });
+        let workspace = Arc::new(StubWorkspace {
+            root: tmp.path().join("workspaces"),
+            ..StubWorkspace::default()
+        });
+        let orc = orc(
+            Arc::clone(&tracker),
+            Arc::clone(&runner),
+            workspace,
+            sysclock(),
+            config_with_hooks_and_proofs(
+                fast_retry(2),
+                1,
+                LifecycleHooks::default(),
+                vec![state("done")?, state("cancelled")?],
+                proofs_root.clone(),
+            )?,
+        );
+
+        let other_work_is_done = async {
+            while guard(&tracker.handoffs).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            ended = orc.run() => panic!("the daemon's work ended: {ended:?}"),
+            () = other_work_is_done => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("stuck"),
+        }
+
+        let issues = lock(&tracker.issues)?.clone();
+        assert_eq!(issues[0].state, state("blocked")?);
+        let run_dir = only_proof_run(&proofs_root, "XSY-9601")?;
+        let saved = std::fs::read_to_string(run_dir.join("stderr.log"))?;
+        assert_eq!(saved.matches("Internal error").count(), 2, "{saved}");
+        assert_eq!(manifest(&run_dir)?["exit_code"], 1);
+        // A session that did start is stopped, once for each attempt.
+        let stops = guard(&runner.stopped)
+            .iter()
+            .filter(|path| path.ends_with("XSY-9601"))
+            .count();
+        assert_eq!(stops, if at_start { 0 } else { 2 });
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_ends_the_retries_of_a_runner_that_cannot_start() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9603", "todo")?]));
+    let runner = Arc::new(BrokenRunner {
+        broken: "XSY-9603",
+        at_start: true,
+        stopped: Mutex::default(),
+    });
+    let workspace = Arc::new(StubWorkspace {
+        root: tmp.path().join("workspaces"),
+        ..StubWorkspace::default()
+    });
+    // Far more attempts than the test has time for.
+    let orc = Arc::new(orc(
+        Arc::clone(&tracker),
+        runner,
+        workspace,
+        sysclock(),
+        config_with(fast_retry(u32::MAX), 1)?,
+    ));
+    let claim = orc.claim_next().await?.ok_or("should claim XSY-9603")?;
+    let run_orc = Arc::clone(&orc);
+    let run = tokio::spawn(async move { run_orc.run_claim(claim).await });
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    orc.shutdown().await;
+
+    let resolution = tokio::time::timeout(std::time::Duration::from_secs(30), run).await??;
+    assert_eq!(resolution?, Resolution::ShutdownReleased);
+    let releases = lock(&tracker.releases)?.clone();
+    assert_eq!(releases.len(), 1, "{releases:?}");
+    assert_eq!(releases[0].1, ReleaseReasonCode::Shutdown);
     Ok(())
 }
 
