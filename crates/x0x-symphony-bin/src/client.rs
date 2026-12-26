@@ -6,13 +6,14 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use x0x_symphony_core::{ApprovalEvent, ApprovalVerdict, Issue, IssueDraft, WorkerCard};
+use x0x_symphony_runner_agent::lending::{LoanView, NewLoan};
 use x0x_symphony_workspace::{Kept, Review};
 
 use crate::{
     api::{
-        ClaimResponse, DiscardResponse, HandoffRequest, HandoffResponse, KeepRequest,
+        ClaimResponse, DiscardResponse, HandoffRequest, HandoffResponse, KeepRequest, LendResponse,
         PendingApproval, Proof, ProofList, ResumeResponse, Routes, Status, SubmitApprovalRequest,
-        Task, Workers,
+        Task, UnlendResponse, Workers,
     },
     auth, config,
 };
@@ -304,6 +305,33 @@ impl SymphonyClient {
     pub async fn discard(&self, id: &str) -> Result<DiscardResponse> {
         self.delete_json(&format!("/symphony/tasks/{id}/work"))
             .await
+    }
+
+    /// Lend a model to a friend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn lend(&self, wish: &NewLoan) -> Result<LendResponse> {
+        self.post_json("/symphony/loans", wish).await
+    }
+
+    /// Fetch the models lent to friends.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn loans(&self) -> Result<Vec<LoanView>> {
+        self.get_json("/symphony/loans").await
+    }
+
+    /// Take a lent model back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn unlend(&self, id: &str) -> Result<UnlendResponse> {
+        self.delete_json(&format!("/symphony/loans/{id}")).await
     }
 
     /// Record a handoff for an issue.

@@ -565,7 +565,7 @@ fn is_safe_env_name(name: &str) -> bool {
         && !reserved.contains(&name)
 }
 
-fn check_model_url(url: &str) -> std::result::Result<(), String> {
+pub(crate) fn check_model_url(url: &str) -> std::result::Result<(), String> {
     let parsed = reqwest::Url::parse(url).map_err(|error| error.to_string())?;
     if parsed.query().is_some()
         || parsed.fragment().is_some()

@@ -1,14 +1,15 @@
 use std::{error::Error, sync::Arc};
 
 use async_trait::async_trait;
-use reqwest::StatusCode;
-use serde_json::Value;
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
 use tokio::{net::TcpListener, task::JoinHandle};
 use x0x_symphony_bin::api::{build_router, AppState};
 use x0x_symphony_core::{
     AgentId, Claim, Handoff, Issue, IssueDraft, IssueId, IssueState, PollContext, ReleaseReason,
     Result as CoreResult, Tracker,
 };
+use x0x_symphony_runner_agent::lending::Lending;
 
 struct TestServer {
     base_url: String,
@@ -251,4 +252,33 @@ async fn spawn_server(state: AppState) -> Result<TestServer, Box<dyn Error>> {
         base_url: format!("http://{addr}"),
         task,
     })
+}
+
+#[tokio::test]
+async fn loans_say_what_is_wrong() -> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let tracker: Arc<dyn Tracker> = Arc::new(StaticTracker { issues: vec![] });
+    let state = AppState::new(tracker, AgentId::new("a")?, "secret-token".to_owned(), None);
+    // Nothing answers there, and nothing needs to.
+    let lending = Lending::new(dir.path(), "http://127.0.0.1:9", None)?;
+    let lender = spawn_server(state.clone().with_lending(Some(Arc::new(lending)))).await?;
+    let without = spawn_server(state).await?;
+    let ask = |method: Method, server: &TestServer, path: &str, body: Value| {
+        reqwest::Client::new()
+            .request(method, format!("{}/symphony/loans{path}", server.base_url))
+            .bearer_auth("secret-token")
+            .json(&body)
+            .send()
+    };
+    let wish = json!({"model": "kestrel", "to": "rowan", "days": 91});
+    for (method, server, path, status) in [
+        (Method::GET, &lender, "", StatusCode::OK),
+        (Method::POST, &lender, "", StatusCode::BAD_REQUEST),
+        (Method::DELETE, &lender, "/none", StatusCode::NOT_FOUND),
+        (Method::GET, &without, "", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let answer = ask(method.clone(), server, path, wish.clone()).await?;
+        assert_eq!(answer.status(), status, "{method} {path}");
+    }
+    Ok(())
 }

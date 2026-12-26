@@ -13,7 +13,7 @@ use crate::{Error, Result};
 
 const MOST_CONNECTIONS: usize = 64;
 
-/// A listener on a random loopback port. Closing it also cuts every open
+/// A listener on a loopback port. Closing it also cuts every open
 /// connection, which is what makes a stop immediate.
 #[derive(Debug)]
 pub(crate) struct Door {
@@ -30,6 +30,15 @@ impl Door {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|source| Error::io("127.0.0.1", source))?;
+        Self::on(listener, handle)
+    }
+
+    /// Answer on a port that is already held.
+    pub(crate) fn on<F, Fut>(listener: TcpListener, handle: F) -> Result<Self>
+    where
+        F: Fn(TcpStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let port = listener
             .local_addr()
             .map_err(|source| Error::io("127.0.0.1", source))?

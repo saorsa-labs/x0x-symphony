@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - For such a job, a handoff lists every file that differs from the start,
   including new, committed and hidden ones. `WorkspaceHandle::start_commit` is
   new.
+- `x0x-symphony lend`, `loans` and `unlend`: lend one model on this machine to a
+  friend over x0x, with an end date and daily limits. The friend reaches that
+  model and nothing else, and taking it back cuts them off at once.
 - `x0x-symphony agents` lists the agents and local model servers on this
   machine.
 - `saorsa_sandbox::StrictPolicy` and `ConfinedChild`.

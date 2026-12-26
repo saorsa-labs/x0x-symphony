@@ -3,7 +3,7 @@ use std::error::Error;
 use axum::{
     extract::Path,
     http::{Method, StatusCode},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use clap::{error::ErrorKind, Parser};
@@ -246,6 +246,47 @@ async fn finished_work_snapshots() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+#[tokio::test]
+async fn lent_models() -> Result<(), Box<dyn Error>> {
+    let stub = spawn_stub_daemon().await?;
+    let ask = |args: &[&str]| {
+        let mut all = vec!["x0x-symphony", "--server", &stub.server];
+        all.extend(["--token", "stub-token"]);
+        all.extend(args);
+        CommandLine::try_parse_from(all).map(cli::run)
+    };
+    let wish = [
+        "lend",
+        "kestrel",
+        "--to",
+        "rowan",
+        "--requests-per-day",
+        "9",
+    ];
+    let unasked = ask(&wish)?.await?;
+    assert_eq!(unasked.exit_code, 1, "no terminal, so nobody can say yes");
+    assert!(unasked.stderr.contains("at most 9 requests a day"));
+    assert!(unasked.stderr.contains("Nothing is lent yet"));
+
+    let lent = "Lent kestrel to rowan until 2027-01-25. The loan's id is 1a2b3c4d.\n\
+                Your friend also has to trust your agent once, on their machine:\n  \
+                x0x trust set aa11 trusted\n";
+    let listed = "- 1a2b3c4d kestrel to rowan until 2027-01-25, open\n  \
+                  today: 3 of 9 requests, 42 tokens\n";
+    let ended = "Taken back. Your friend cannot use it any more. x0x did not answer, so it \
+                 will be told later.\n";
+    let mut agreed = wish.to_vec();
+    agreed.push("--yes");
+    for (args, stdout) in [
+        (&agreed[..], lent),
+        (&["loans"], listed),
+        (&["unlend", "1a2b3c4d"], ended),
+    ] {
+        assert_eq!(ask(args)?.await?, cli::Output::success(stdout));
+    }
+    Ok(())
+}
+
 #[test]
 fn workers_help_snapshot() -> Result<(), Box<dyn Error>> {
     assert_eq!(
@@ -430,6 +471,8 @@ async fn spawn_stub_daemon() -> Result<StubDaemon, Box<dyn Error>> {
             get(stub_work).delete(stub_work),
         )
         .route("/symphony/tasks/{id}/keep", post(stub_keep))
+        .route("/symphony/loans", get(stub_loans).post(stub_lend))
+        .route("/symphony/loans/{id}", delete(stub_unlend))
         .route("/symphony/status", get(stub_status))
         .route("/symphony/workers", get(stub_workers))
         .route("/symphony/routes", get(stub_routes))
@@ -471,6 +514,29 @@ fn render_help(path: &[&str]) -> Result<String, Box<dyn Error>> {
         Err(error) if error.kind() == ErrorKind::DisplayHelp => Ok(error.to_string()),
         Err(error) => Err(error.into()),
     }
+}
+
+fn loan() -> serde_json::Value {
+    json!({
+        "id": "1a2b3c4d", "model": "kestrel", "to": "rowan", "agent": "bb22",
+        "ends": 1_800_835_200_u64, "limits": {"requests": 9, "tokens": null},
+        "today": {"date": "2026-12-26", "requests": 3, "tokens": 42},
+        "open": true, "problem": null,
+    })
+}
+
+async fn stub_loans() -> Json<serde_json::Value> {
+    Json(json!([loan()]))
+}
+
+async fn stub_lend(Json(wish): Json<serde_json::Value>) -> Json<serde_json::Value> {
+    assert_eq!(wish["limits"]["requests"], 9);
+    assert_eq!(wish["days"], 30);
+    Json(json!({"loan": loan(), "lender": "aa11"}))
+}
+
+async fn stub_unlend(Path(id): Path<String>) -> Json<serde_json::Value> {
+    Json(json!({"id": id, "ended": "here_first"}))
 }
 
 async fn stub_tasks() -> Json<serde_json::Value> {

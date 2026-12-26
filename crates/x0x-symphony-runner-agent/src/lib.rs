@@ -13,6 +13,7 @@ mod egress;
 pub mod error;
 mod gateway;
 mod hosted;
+pub mod lending;
 pub mod output;
 pub mod permission;
 mod runner;

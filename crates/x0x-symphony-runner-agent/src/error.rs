@@ -51,6 +51,12 @@ pub enum Error {
     /// The HTTP client could not be set up.
     #[error("model gateway: {0}")]
     Http(#[from] reqwest::Error),
+    /// x0xd refused something, or did not answer.
+    #[error("{0}")]
+    X0x(String),
+    /// There is no such loan.
+    #[error("there is no loan {0}")]
+    UnknownLoan(String),
     /// No such session, or it has ended.
     #[error("agent session {0} is not active")]
     UnknownSession(String),
