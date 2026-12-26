@@ -334,6 +334,23 @@ non-zero on any missing/invalid key, printing one clear error per problem:
 | `retention` | Optional proof reaper settings: `proofs_days` (default 30, ≥ 1) and `reap_interval_secs` (default 3600, ≥ 60) |
 | `runner` | `kind` (`shell`); the `runner:` block is then resolved by `RunnerSpec::from_workflow_config` (so `runner.preset` and optional `runner.sandbox` are accepted) |
 
+### What the agent is told
+
+The text below the front-matter is the prompt. These names are filled in:
+`{{ issue.title }}`, `{{ issue.description }}`, `{{ issue.identifier }}`,
+`{{ issue.id }}`, `{{ issue.state }}`, `{{ issue.priority }}` and
+`{{ attempt }}`, which counts from 1. Everything else is sent as it is.
+
+- The agent always gets the job. A description that the template leaves out comes
+  at the end. The title comes before it if the template gives neither a title nor
+  a description that has text. So an empty template sends both.
+- Any other name between `{{` and `}}` is an error that `config check` shows. There
+  are no conditions or loops: `{% if %}` is sent as text. To write about `{{` itself,
+  put a space between the braces.
+- `issue.labels` and `issue.url` are refused. A task's signature and your approval
+  cover its title and description, so others could still change these two later.
+- Each run keeps the prompt of its last attempt as `prompt.md` with its proof.
+
 ### Who can read a project
 
 x0x shares task lists and their records with other computers. Every workflow
@@ -548,7 +565,8 @@ retry releases preserve workspaces and do not fire `before_remove`.
 ### Proof artefacts
 
 Every dispatch creates `proofs/<issue-id>/<utc-timestamp>/` under the tracked
-repository. The directory contains `stdout.log`, `stderr.log`, any
+repository. The directory contains `stdout.log`, `stderr.log`, `prompt.md` once an agent
+starts, any
 `artifact-*.bin` files emitted by runner artifact events, and a final
 `manifest.json`. Successful handoffs link this relative directory in
 `handoff.proofs_dir` before the handoff is signed.

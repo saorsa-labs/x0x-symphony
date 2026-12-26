@@ -338,7 +338,8 @@ ADR-0004 records this choice and the convergence path with
 
 ## 8. Workflow loader
 
-Loads `WORKFLOW.md` (frontmatter YAML + Liquid-style prompt template).
+Loads `WORKFLOW.md`: frontmatter YAML, then the prompt, in which names such as
+`{{ issue.title }}` are filled in.
 Required keys:
 
 - `tracker.kind` — `x0x_crdt` (aliases `crdt` / `x0x`) for M3+. `github` is

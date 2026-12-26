@@ -734,7 +734,6 @@ where
         else {
             return Ok(Resolution::Blocked);
         };
-        let workspace_path = handle.path.clone();
 
         if self
             .block_if_hook_failed(
@@ -767,7 +766,7 @@ where
             }
 
             let outcome = match self
-                .run_attempt(claim, &mut guard, &issue, &workspace_path, &mut proof)
+                .run_attempt(claim, &mut guard, &issue, attempts, &handle, &mut proof)
                 .await?
             {
                 AttemptOutcome::ShutdownReleased => return Ok(Resolution::ShutdownReleased),
@@ -1622,10 +1621,13 @@ where
         claim: &Claim,
         guard: &mut HeldClaim<'_, T, R, W>,
         issue: &Issue,
-        workspace_path: &std::path::Path,
+        attempt: u32,
+        workspace: &WorkspaceHandle,
         proof: &mut ProofRun,
     ) -> Result<AttemptOutcome> {
-        let context = SessionContext::new(issue.clone(), workspace_path.to_path_buf());
+        let prompt = self.config.prompt.render(issue, attempt);
+        proof.record_prompt(&prompt)?;
+        let context = SessionContext::new(issue.clone(), workspace.path.clone());
         let session = match self.runner.start_session(context).await {
             Ok(session) => session,
             Err(_) if self.is_shutdown() => {
@@ -1633,11 +1635,8 @@ where
             }
             Err(error) => return failed_attempt(issue, proof, &error.into()),
         };
-        let event_writer = proof.spawn_event_writer(
-            self.runner.stream_events(&session),
-            workspace_path.to_path_buf(),
-        );
-        let prompt = Prompt::new(issue.description.clone());
+        let event_writer =
+            proof.spawn_event_writer(self.runner.stream_events(&session), workspace.path.clone());
         // The run-turn branch takes ownership; clone first so the shutdown
         // branch still owns a handle to stop the same runner-side session. A
         // second clone lets us clean up if the runner errors without returning

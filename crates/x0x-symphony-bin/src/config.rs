@@ -13,7 +13,8 @@ use x0x_symphony_core::{
     shard, AgentId, IssueState, LifecycleHooks, SymphonyError, WorkflowDefinition,
 };
 use x0x_symphony_orchestrator::{
-    Config as OrchestratorConfig, NetworkDispatchPolicy, RetentionPolicy, RetryPolicy, TrustLevel,
+    Config as OrchestratorConfig, NetworkDispatchPolicy, PromptTemplate, RetentionPolicy,
+    RetryPolicy, TrustLevel,
 };
 use x0x_symphony_signing::SigningPolicy;
 
@@ -75,6 +76,8 @@ pub enum Error {
 pub struct WorkflowConfig {
     /// Core workflow definition: raw JSON config plus prompt template body.
     pub definition: WorkflowDefinition,
+    /// What agents are told, from the text below the YAML.
+    pub prompt: PromptTemplate,
     /// Tracker settings.
     pub tracker: TrackerConfig,
     /// Polling settings.
@@ -305,6 +308,9 @@ impl WorkflowConfig {
         let sharding = parse_sharding(root, &mut problems);
         let workers = parse_workers(root, &mut problems);
         let runner = parse_runner(root, &raw, &mut problems);
+        let prompt = PromptTemplate::parse(&prompt_template)
+            .map_err(|problem| problems.push(problem))
+            .ok();
 
         if problems.is_empty() {
             if let Err(error) = crate::runner::check_block(&raw) {
@@ -319,6 +325,7 @@ impl WorkflowConfig {
         let definition = WorkflowDefinition::new(raw, prompt_template);
         Ok(Self {
             definition,
+            prompt: prompt.ok_or_else(internal_validation_gap)?,
             tracker: tracker.ok_or_else(internal_validation_gap)?,
             polling: polling.ok_or_else(internal_validation_gap)?,
             workspace: workspace.ok_or_else(internal_validation_gap)?,
@@ -373,6 +380,7 @@ impl WorkflowConfig {
             .retry(retry)
             .hooks(self.hooks.to_lifecycle_hooks())
             .validation_commands(self.validation.clone())
+            .prompt(self.prompt.clone())
             .required_trust(self.security.required_trust)
             .network_dispatch(self.security.network_dispatch)
             .retention(RetentionPolicy {
@@ -406,10 +414,11 @@ fn split_frontmatter(content: &str) -> Result<(&str, &str)> {
     let Some(after_open) = content.strip_prefix("---\n") else {
         return Err(Error::MissingFrontmatter);
     };
-    let Some((yaml, body)) = after_open.split_once("\n---\n") else {
-        return Err(Error::MissingFrontmatter);
-    };
-    Ok((yaml, body))
+    after_open
+        .split_once("\n---\n")
+        // Without a prompt, the file may end right after the closing `---`.
+        .or_else(|| after_open.strip_suffix("\n---").map(|yaml| (yaml, "")))
+        .ok_or(Error::MissingFrontmatter)
 }
 
 fn reject_legacy_codex_block(root: &Map<String, Value>, problems: &mut Vec<String>) {

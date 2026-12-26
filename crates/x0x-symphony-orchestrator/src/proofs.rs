@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use tokio::task::JoinHandle;
 use x0x_symphony_core::{
-    AgentId, Claim, EventStream, Issue, ReleaseReason, RunnerCapabilities, RunnerEventKind,
+    AgentId, Claim, EventStream, Issue, Prompt, ReleaseReason, RunnerCapabilities, RunnerEventKind,
 };
 use x0x_symphony_workspace::containment::{
     canonicalize_root, sanitize_issue_identifier, validate_existing_workspace_path,
@@ -29,6 +29,8 @@ const STDERR_LOG: &str = "stderr.log";
 /// What an agent did, one JSON object per line. Only written by runners that
 /// report it.
 const ACTIVITY_LOG: &str = "activity.jsonl";
+/// What the agent was told, at its last attempt.
+const PROMPT_MD: &str = "prompt.md";
 const MANIFEST_JSON: &str = "manifest.json";
 
 #[derive(Clone, Debug, Serialize)]
@@ -159,6 +161,11 @@ impl ProofRun {
 
     pub(crate) fn record_hook(&mut self, phase_name: &str, status: &str) {
         self.hooks.push(format!("{phase_name}:{status}"));
+    }
+
+    pub(crate) fn record_prompt(&self, prompt: &Prompt) -> Result<()> {
+        let path = self.dir.join(PROMPT_MD);
+        fs::write(&path, prompt.as_str()).map_err(|source| Error::ProofIo { path, source })
     }
 
     pub(crate) fn record_failed_attempt(&self, reason: &str) -> Result<()> {

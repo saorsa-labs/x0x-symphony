@@ -87,6 +87,35 @@ async fn workflow_with_runner_sandbox_passes_config_check() -> Result<(), Box<dy
 }
 
 #[test]
+fn the_prompt_is_checked_and_passed_on() -> Result<(), Box<dyn Error>> {
+    let workflow = workflow_missing("none");
+    let with = |prompt: &str| workflow.replace("---\nPrompt\n", prompt);
+    let issue = x0x_symphony_core::Issue::new(
+        x0x_symphony_core::IssueId::new("XSY-1")?,
+        "XSY-1",
+        "Fix the clock",
+        x0x_symphony_core::IssueState::new("todo")?,
+        "2026-01-01T00:00:00Z",
+    )?;
+    for (prompt, told) in [
+        ("---\nDo {{ issue.title }}.\n", "Do Fix the clock."),
+        ("---\n", "Fix the clock"),
+        ("---", "Fix the clock"),
+    ] {
+        let config = WorkflowConfig::from_markdown(&with(prompt))?;
+        let config = config.to_orchestrator_config(AgentId::new("agent-a")?)?;
+        assert_eq!(config.prompt.render(&issue, 1).as_str(), told);
+    }
+    let wrong = WorkflowConfig::from_markdown(&with("---\n\n{{ issue.labels }}\n"));
+    let Err(ConfigError::Invalid { problems }) = wrong else {
+        return Err("it should be refused".into());
+    };
+    assert!(problems[0].contains("line 2"), "{problems:?}");
+    assert!(problems[0].contains("not signed"), "{problems:?}");
+    Ok(())
+}
+
+#[test]
 fn security_config_maps_to_orchestrator_config() -> Result<(), Box<dyn Error>> {
     let workflow = with_required_signing(&workflow_with_security(concat!(
         "  required_trust: known\n",
