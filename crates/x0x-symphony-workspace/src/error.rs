@@ -53,6 +53,14 @@ pub enum Error {
         reason: String,
     },
 
+    /// The job began with a copy that its model may not see. Everybody who can
+    /// see the job can read this.
+    #[error(
+        "this job began with a copy that has the project's git history, which the lender of a \
+         model may not see. Make a new job, or use a model of your own"
+    )]
+    HasHistory,
+
     /// Finished work cannot be shown or kept as things are now.
     #[error("{0}")]
     Work(String),
@@ -235,6 +243,10 @@ pub enum Error {
 
 impl Error {
     pub(crate) fn into_core(self) -> SymphonyError {
-        SymphonyError::Workspace(self.to_string())
+        match self {
+            // It concerns one job, and the daemon has others to work on.
+            Self::HasHistory => SymphonyError::LimitReached(self.to_string()),
+            _ => SymphonyError::Workspace(self.to_string()),
+        }
     }
 }

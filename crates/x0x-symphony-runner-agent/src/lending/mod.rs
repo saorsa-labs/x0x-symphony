@@ -12,7 +12,6 @@ mod answer;
 mod ask;
 mod service;
 mod used;
-mod x0xd;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,12 +28,15 @@ use tokio::{
     sync::{Mutex, Semaphore},
 };
 
+pub(crate) use self::{
+    service::{client, ENDED},
+    used::USED_UP,
+};
 pub use used::{Day, DayLimits};
 
 use self::{
-    service::{client, hold, Lent},
+    service::{hold, Lent},
     used::Used,
-    x0xd::{is_agent_id, X0xd},
 };
 use crate::{
     acp::short,
@@ -42,12 +44,13 @@ use crate::{
     credential::SignIn,
     discover::{local_model_servers, read_models},
     door::Door,
-    terms::{load, write},
+    terms::{load, save},
+    x0xd::{is_agent_id, X0xd},
     AgentsConfig, Error, Result,
 };
 
 /// Systems do not hand these out to programs that want any free port.
-const PORTS: std::ops::Range<u16> = 28_000..29_000;
+pub(crate) const PORTS: std::ops::Range<u16> = 28_000..29_000;
 /// x0x allows no longer grant.
 const MOST_DAYS: u32 = 90;
 const LOOK_EVERY: Duration = Duration::from_secs(30);
@@ -176,7 +179,7 @@ pub struct Lending {
 }
 
 /// Seconds since 1970.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     u64::try_from(OffsetDateTime::now_utc().unix_timestamp()).unwrap_or(0)
 }
 
@@ -193,7 +196,7 @@ impl Lending {
     /// daemon uses it.
     pub fn new(data_dir: &Path, x0xd_url: &str, x0xd_token: Option<String>) -> Result<Self> {
         let folder = data_dir.join("lending");
-        let only_one = hold_folder(&folder)?;
+        let only_one = hold_folder(&folder, "lock")?;
         let mut saved: Saved = load(&folder.join("loans.json"))?;
         if saved.mark.is_empty() {
             saved.mark = new_id();
@@ -502,11 +505,7 @@ impl Lending {
     }
 
     fn save(&self, saved: &Saved) -> Result<()> {
-        let file = self.folder.join("loans.json");
-        serde_json::to_vec_pretty(saved)
-            .map_err(std::io::Error::from)
-            .and_then(|text| write(&file, &text))
-            .map_err(|error| Error::io(file, error))
+        save(&self.folder.join("loans.json"), saved)
     }
 
     async fn put_right(&self, state: &mut State) -> Result<()> {
@@ -659,8 +658,9 @@ fn no_model(model: &str, offered: &[String]) -> Error {
     Error::config("model", format!("no server here has {model:?}. {offered}"))
 }
 
-fn hold_folder(folder: &Path) -> Result<std::fs::File> {
-    let file = folder.join("lock");
+/// Two daemons on one folder would undo each other's work.
+pub(crate) fn hold_folder(folder: &Path, lock: &str) -> Result<std::fs::File> {
+    let file = folder.join(lock);
     let lock = std::fs::create_dir_all(folder)
         .and_then(|()| std::fs::File::create(&file))
         .map_err(|error| Error::io(&file, error))?;
@@ -668,7 +668,7 @@ fn hold_folder(folder: &Path) -> Result<std::fs::File> {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(Error::config(
             folder.display().to_string(),
-            "another daemon already lends from this folder",
+            "another daemon already uses this folder",
         )),
         Err(std::fs::TryLockError::Error(error)) => Err(Error::io(file, error)),
     }

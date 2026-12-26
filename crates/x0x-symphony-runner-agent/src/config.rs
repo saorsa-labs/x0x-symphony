@@ -55,6 +55,10 @@ pub struct ProjectSpec {
     /// for a repository with old secrets in it.
     #[serde(default = "default_history")]
     pub history: u32,
+    /// Borrowed models that jobs on this project may use, by the names that
+    /// `x0x-symphony borrow` gave them. Their lenders can read the project.
+    #[serde(default)]
+    pub loans: BTreeSet<String>,
 }
 
 const fn default_history() -> u32 {
@@ -88,16 +92,21 @@ pub enum Listen {
     Allow,
 }
 
-/// The model an agent uses.
-#[derive(Clone, Debug, Deserialize)]
+/// The model an agent uses: either `loan`, or `url`, `id` and the rest.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
+    /// A borrowed model, by the name that `x0x-symphony borrow` gave it.
+    #[serde(default)]
+    pub loan: Option<String>,
     /// Base URL. Plain `http` is accepted only for this machine.
+    #[serde(default)]
     pub url: String,
     /// The API it speaks. Decides where the key goes.
     #[serde(default)]
     pub api: Api,
     /// Model name to ask for.
+    #[serde(default)]
     pub id: String,
     /// Other models that the agent may ask the same server for. Requests for
     /// any model but these and `id` are refused.
@@ -276,7 +285,7 @@ impl AgentsConfig {
         let mut merged = parse(BUILT_IN)?;
         let owner = parse(text)?;
         if !owner.is_null() {
-            drop_replaced_sign_ins(&mut merged, &owner);
+            drop_replaced(&mut merged, &owner);
             merge(&mut merged, owner);
         }
         let mut config: Self = serde_json::from_value(merged)
@@ -313,6 +322,35 @@ impl AgentsConfig {
                 ),
             )
         })
+    }
+
+    /// Check that an agent that uses the borrowed model `loan` may work on
+    /// `project`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the owner has not allowed it, or there is no
+    /// project.
+    pub fn check_loan(&self, loan: &str, project: Option<&str>) -> Result<()> {
+        let Some(project) = project else {
+            return Err(Error::config(
+                "workspace.project",
+                format!(
+                    "this agent uses the borrowed model {loan}, whose lender can read the job. \
+                     So name a project here, and list {loan} in its loans in {AGENTS_FILE}"
+                ),
+            ));
+        };
+        if self.project(project)?.loans.contains(loan) {
+            return Ok(());
+        }
+        Err(Error::config(
+            format!("projects.{project}.loans"),
+            format!(
+                "does not list {loan}, which this agent borrows. Its lender can read everything \
+                 that a job reads. If that is fine for this project, add {loan} in {AGENTS_FILE}"
+            ),
+        ))
     }
 
     /// Check the shape of a workflow's `runner:` block, without knowing which
@@ -442,6 +480,44 @@ impl AgentSpec {
         key.map_or(Ok(()), Err)
     }
 
+    /// The name of the borrowed model it uses, if it does.
+    #[must_use]
+    pub fn loan(&self) -> Option<&str> {
+        self.model.as_ref()?.loan.as_deref()
+    }
+
+    /// A lender steers the agent, as every model does. So nothing but the model
+    /// may be within its reach.
+    fn check_can_borrow(&self) -> std::result::Result<(), (&'static str, &'static str)> {
+        let Some(model) = &self.model else {
+            return Ok(());
+        };
+        let alone = model.url.is_empty()
+            && model.id.is_empty()
+            && model.also.is_empty()
+            && !model.hosted_tools
+            && model.api == Api::Openai
+            && matches!(model.sign_in, SignIn::None);
+        if !alone {
+            return Err(("model", "takes either `loan`, or `url`, `id` and the rest"));
+        }
+        let chat = "POST /chat/completions";
+        if !self.allow.contains(chat) || self.allow.iter().any(|entry| entry != chat) {
+            return Err((
+                "model.loan",
+                "this agent cannot use a borrowed model: those speak only the OpenAI chat API",
+            ));
+        }
+        if !self.hosts.is_empty() || self.listen != Listen::Never {
+            return Err((
+                "model.loan",
+                "the lender of a model could send the project elsewhere, so an agent with \
+                 `hosts` or `listen` cannot use one",
+            ));
+        }
+        Ok(())
+    }
+
     fn prepare(&mut self, name: &str) -> Result<()> {
         let bad =
             |key: &str, message: &str| Err(Error::config(format!("agents.{name}.{key}"), message));
@@ -491,7 +567,12 @@ impl AgentSpec {
                 return bad("allow", "entries look like `POST /chat/completions`");
             }
         }
-        if let Some(model) = &self.model {
+        if self.loan().is_some() {
+            self.check_can_borrow()
+                .or_else(|(key, message)| bad(key, message))?;
+            // A lender gets nothing but the request itself.
+            self.forward_headers.clear();
+        } else if let Some(model) = &self.model {
             let plain = |id: &String| !id.is_empty() && !id.contains([' ', '\n', '\t']);
             if !std::iter::once(&model.id).chain(&model.also).all(plain) {
                 return bad("model.id", "must be a model's name, without spaces");
@@ -589,7 +670,9 @@ pub(crate) fn is_loopback(url: &reqwest::Url) -> bool {
     })
 }
 
-fn drop_replaced_sign_ins(base: &mut Value, owner: &Value) {
+/// A sign-in belongs to one address, and nothing of another model belongs to a
+/// borrowed one.
+fn drop_replaced(base: &mut Value, owner: &Value) {
     let Some(agents) = owner.get("agents").and_then(Value::as_object) else {
         return;
     };
@@ -599,6 +682,10 @@ fn drop_replaced_sign_ins(base: &mut Value, owner: &Value) {
             .get_mut("agents")
             .and_then(|agents| agents.get_mut(name)?.get_mut("model")?.as_object_mut());
         let Some(old) = old else { continue };
+        if given("loan").is_some_and(|loan| !loan.is_null()) {
+            old.clear();
+            continue;
+        }
         let moved = given("url").is_some_and(|url| old.get("url") != Some(url));
         if moved || given("sign_in").is_some() {
             old.remove("sign_in");
@@ -698,6 +785,58 @@ mod tests {
         assert_eq!(config.project("app").expect("app").history, 50);
         for wrong in ["folder: code/app", "history: 5", "folder: /a, hooks: true"] {
             assert!(read(wrong).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_borrowed_model_replaces_all_of_another() {
+        let read = |agent: &str, more: &str| {
+            AgentsConfig::from_owner_yaml(&format!(
+                "agents: {{{agent}: {{model: {{loan: kestrel{more}}}}}}}"
+            ))
+        };
+        for name in ["pi", "grok"] {
+            let config = read(name, "").expect("owner file");
+            let agent = &config.agents[name];
+            assert_eq!(agent.loan(), Some("kestrel"));
+            assert!(agent.forward_headers.is_empty());
+            let model = agent.model.as_ref().expect("model");
+            assert!(model.url.is_empty() && model.sign_in.file().is_none());
+        }
+        for more in [
+            ", id: m",
+            ", url: 'http://127.0.0.1:1'",
+            ", hosted_tools: true",
+        ] {
+            assert!(
+                message(read("pi", more)).contains("either `loan`"),
+                "{more}"
+            );
+        }
+        // Its lender steers the agent, and could send the project elsewhere.
+        for other in ["claude", "agy"] {
+            assert!(message(read(other, "")).contains("cannot use a borrowed model"));
+        }
+        for way_out in ["hosts: [example.com]", "listen: allow", "listen: ask"] {
+            let yaml = format!("agents: {{pi: {{{way_out}, model: {{loan: kestrel}}}}}}");
+            let refused = message(AgentsConfig::from_owner_yaml(&yaml));
+            assert!(refused.contains("cannot use one"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_project_has_to_allow_a_loan() {
+        let yaml = "projects: {app: {folder: /code/app, loans: [kestrel]}, own: {folder: /own}}";
+        let config = AgentsConfig::from_owner_yaml(yaml).expect("owner file");
+        assert!(config.check_loan("kestrel", Some("app")).is_ok());
+        for (loan, project, wanted) in [
+            ("osprey", Some("app"), "projects.app.loans"),
+            ("kestrel", Some("own"), "projects.own.loans"),
+            ("kestrel", Some("other"), "no project is called"),
+            ("kestrel", None, "name a project"),
+        ] {
+            let refused = message(config.check_loan(loan, project));
+            assert!(refused.contains(wanted), "{refused}");
         }
     }
 

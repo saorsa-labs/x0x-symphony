@@ -52,6 +52,9 @@ const WAIT_LIMIT: Duration = Duration::from_mins(2);
 /// Requests of one friend that may wait or be answered.
 const MOST_WAITING: usize = 4;
 
+/// What a friend is told when the time of the loan is over.
+pub(crate) const ENDED: &str = "this loan has ended";
+
 type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 /// The model, and what a friend may do with it.
@@ -90,7 +93,7 @@ struct Work {
     _place: OwnedSemaphorePermit,
 }
 
-pub(super) fn client() -> Result<reqwest::Client> {
+pub(crate) fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -151,7 +154,7 @@ impl Service {
             return refusal(StatusCode::UNAUTHORIZED, "this is not your loan");
         }
         if self.lent.ends <= now() {
-            return refusal(StatusCode::FORBIDDEN, "this loan has ended");
+            return refusal(StatusCode::FORBIDDEN, ENDED);
         }
         match (request.method(), request.uri().path()) {
             (&Method::GET, "/loan") => {

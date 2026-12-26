@@ -46,10 +46,14 @@ pub enum SignIn {
         #[serde(default)]
         renew: Option<String>,
     },
+    /// The key of a borrowed model. No file can say this.
+    #[serde(skip)]
+    Held(Secret),
 }
 
 /// A secret that cannot be printed by accident.
-pub(crate) struct Secret(String);
+#[derive(Clone)]
+pub struct Secret(String);
 
 impl Secret {
     pub(crate) fn new(value: String) -> Self {
@@ -77,7 +81,7 @@ impl SignIn {
     /// The file the agent must never read, if there is one.
     pub(crate) fn file(&self) -> Option<&Path> {
         match self {
-            Self::None => None,
+            Self::None | Self::Held(_) => None,
             Self::File { path, .. } | Self::JsonFile { path, .. } => Some(path),
         }
     }
@@ -91,7 +95,7 @@ impl SignIn {
     pub(crate) fn check_key(&self) -> Result<()> {
         match self {
             Self::File { .. } => self.read_file().map(drop),
-            Self::None | Self::JsonFile { .. } => Ok(()),
+            Self::None | Self::JsonFile { .. } | Self::Held(_) => Ok(()),
         }
     }
 
@@ -106,7 +110,9 @@ impl SignIn {
             } => renew.clone(),
             Self::File { path, .. } => format!("put a working API key in {}", path.display()),
             Self::JsonFile { path, .. } => format!("renew the sign-in in {}", path.display()),
-            Self::None => "the model server wants a sign-in, but none is configured".to_owned(),
+            Self::None | Self::Held(_) => {
+                "the model server wants a sign-in, but none is configured".to_owned()
+            }
         }
     }
 
@@ -114,6 +120,7 @@ impl SignIn {
     pub(crate) async fn read(&self) -> Result<Option<Secret>> {
         match self {
             Self::None => Ok(None),
+            Self::Held(key) => Ok(Some(key.clone())),
             Self::File { .. } | Self::JsonFile { .. } => {
                 let source = self.clone();
                 tokio::task::spawn_blocking(move || source.read_file())

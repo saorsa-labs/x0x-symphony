@@ -1,247 +1,19 @@
 //! Lending a model, with stand-ins for x0xd and the model server.
 #![allow(clippy::expect_used, clippy::panic, missing_docs)]
 
+mod common;
+
 use std::{
-    convert::Infallible,
     path::Path,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
-use bytes::Bytes;
+use common::{client, model_server, stand_in, until, Model, X0xd, FRIEND};
 use futures_util::StreamExt;
-use http_body_util::{combinators::UnsyncBoxBody, BodyExt, Full, StreamBody};
-use hyper::{
-    body::{Frame, Incoming},
-    service::service_fn,
-    Request, Response,
-};
-use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::{net::TcpListener, time::sleep};
 use x0x_symphony_runner_agent::lending::{DayLimits, Ended, Lending, NewLoan};
-
-const FRIEND: &str = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
-type Body = UnsyncBoxBody<Bytes, Infallible>;
-
-async fn serve<F, Fut>(answer: F) -> String
-where
-    F: Fn(String, Value) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = (u16, Body)> + Send + 'static,
-{
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let url = format!("http://{}", listener.local_addr().expect("address"));
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let answer = answer.clone();
-            let service = service_fn(move |request: Request<Incoming>| {
-                let answer = answer.clone();
-                async move {
-                    let what = format!("{} {}", request.method(), request.uri().path());
-                    let body = request
-                        .into_body()
-                        .collect()
-                        .await
-                        .expect("body")
-                        .to_bytes();
-                    let body = serde_json::from_slice(&body).unwrap_or_default();
-                    let (status, body) = answer(what, body).await;
-                    let response = Response::builder().status(status).body(body);
-                    Ok::<_, Infallible>(response.expect("response"))
-                }
-            });
-            tokio::spawn(
-                hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), service),
-            );
-        }
-    });
-    url
-}
-
-fn full(value: &Value) -> Body {
-    Full::new(Bytes::from(value.to_string())).boxed_unsync()
-}
-
-/// The parts of x0xd that lending uses.
-#[derive(Default)]
-struct X0xd {
-    grants: Mutex<Vec<Value>>,
-    entries: Mutex<Vec<Value>>,
-    made: AtomicUsize,
-    connect_is_off: AtomicBool,
-    fails: Mutex<Option<&'static str>>,
-    /// x0xd says "fine", with an answer that makes no sense.
-    odd: AtomicBool,
-    other_agent: AtomicBool,
-    /// How long each answer takes.
-    slow: Mutex<Duration>,
-}
-
-impl X0xd {
-    fn answer(&self, what: &str, body: &Value) -> (u16, Value) {
-        if self
-            .fails
-            .lock()
-            .expect("lock")
-            .is_some_and(|part| what.contains(part))
-        {
-            return (503, json!({"error": "not now"}));
-        }
-        if self.odd.load(Ordering::SeqCst) && what == "GET /grants" {
-            return (200, json!({"grants": [{"id": "new kind"}]}));
-        }
-        let number = self.made.fetch_add(1, Ordering::SeqCst);
-        let mut grants = self.grants.lock().expect("lock");
-        let mut entries = self.entries.lock().expect("lock");
-        let last = what.rsplit('/').next().unwrap_or_default();
-        match what {
-            "GET /agent" => {
-                let other = self.other_agent.load(Ordering::SeqCst);
-                (
-                    200,
-                    json!({"agent_id": if other { "cc" } else { "aa" }, "user_id": "bb"}),
-                )
-            }
-            "GET /diagnostics/connect" => {
-                let on = !self.connect_is_off.load(Ordering::SeqCst);
-                (
-                    200,
-                    json!({"acl_summary": {"enabled": on, "loaded_from": "~/acl.toml"}}),
-                )
-            }
-            "GET /contacts" => (
-                200,
-                json!({"contacts": [
-                    {"agent_id": FRIEND, "label": "Rowan"},
-                    {"agent_id": "1", "label": "Sam"}, {"agent_id": "2", "label": "sam"},
-                ]}),
-            ),
-            "GET /grants" => (200, json!({"grants": *grants, "store_error": null})),
-            "POST /grants" => {
-                let grant = json!({
-                    "grant_id": format!("{number:064}"), "status": "active", "caps": body["caps"],
-                    "grantee": {"agent": body["grantee_agent"]}, "expiry": body["expiry"],
-                });
-                grants.push(grant.clone());
-                (200, json!({"grant": grant}))
-            }
-            "GET /acl/connect" => (200, json!({"entries": *entries})),
-            "POST /acl/connect" => {
-                entries
-                    .push(json!({"id": format!("api-{number}"), "origin": "api", "entry": body}));
-                (200, json!({"ok": true}))
-            }
-            _ if what.starts_with("DELETE /grants/") => {
-                for grant in grants.iter_mut().filter(|grant| grant["grant_id"] == last) {
-                    grant["status"] = json!("revoked");
-                }
-                (200, json!({"ok": true}))
-            }
-            _ if what.starts_with("DELETE /acl/connect/") => {
-                let before = entries.len();
-                entries.retain(|entry| entry["id"] != last);
-                (if entries.len() < before { 200 } else { 404 }, json!({}))
-            }
-            _ => panic!("lending has no business with {what}"),
-        }
-    }
-
-    fn active(&self) -> Vec<Value> {
-        let grants = self.grants.lock().expect("lock");
-        let active = grants.iter().filter(|grant| grant["status"] == "active");
-        active.cloned().collect()
-    }
-
-    fn ports(&self) -> Vec<String> {
-        let entries = self.entries.lock().expect("lock");
-        let targets = entries.iter().map(|entry| &entry["entry"]["targets"][0]);
-        targets
-            .map(|target| target.as_str().expect("target").to_owned())
-            .collect()
-    }
-}
-
-/// How the model server saw things.
-#[derive(Default)]
-struct Model {
-    asked: Mutex<Vec<Value>>,
-    working: AtomicUsize,
-    most: AtomicUsize,
-}
-
-struct Working(Arc<Model>);
-
-impl Working {
-    fn start(model: &Arc<Model>) -> Self {
-        let now = model.working.fetch_add(1, Ordering::SeqCst) + 1;
-        model.most.fetch_max(now, Ordering::SeqCst);
-        Self(Arc::clone(model))
-    }
-}
-
-impl Drop for Working {
-    fn drop(&mut self) {
-        self.0.working.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-async fn model_server(model: Arc<Model>) -> String {
-    let url = serve(move |what, body| {
-        let model = Arc::clone(&model);
-        async move {
-            if what == "GET /v1/models" {
-                return (
-                    200,
-                    full(&json!({"data": [{"id": "/models/kestrel"}, {"id": "x-cloud"}]})),
-                );
-            }
-            model.asked.lock().expect("lock").push(body.clone());
-            let work = Working::start(&model);
-            let prompt = body["messages"][0]["content"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            if prompt == "too long" {
-                return (
-                    400,
-                    full(&json!({"error": "/models/kestrel has 10 tokens"})),
-                );
-            }
-            if body["stream"] == false {
-                sleep(Duration::from_millis(100)).await;
-                drop(work);
-                return (
-                    200,
-                    full(&json!({
-                        "model": "/models/kestrel", "choices": [{"message": {"content": "hi"}}],
-                        "usage": {"total_tokens": 12},
-                    })),
-                );
-            }
-            let pieces = if prompt == "forever" { 100_000 } else { 3 };
-            let parts = futures_util::stream::unfold((0, work), move |(at, work)| async move {
-                let line = match at {
-                    _ if at < pieces => {
-                        r#"{"model":"/models/kestrel","choices":[{"delta":{"content":"w"}}]}"#
-                    }
-                    _ if at == pieces => r#"{"choices":[],"usage":{"total_tokens":30}}"#,
-                    _ if at == pieces + 1 => "[DONE]",
-                    _ => return None,
-                };
-                sleep(Duration::from_millis(5)).await;
-                let frame = Frame::data(Bytes::from(format!("data: {line}\n\n")));
-                Some((Ok::<_, Infallible>(frame), (at + 1, work)))
-            });
-            (200, StreamBody::new(parts).boxed_unsync())
-        }
-    })
-    .await;
-    format!("{url}/v1")
-}
 
 struct Setup {
     dir: tempfile::TempDir,
@@ -259,17 +31,7 @@ fn lending(dir: &Path, url: &str) -> Lending {
 async fn setup() -> Setup {
     let dir = tempfile::tempdir().expect("tempdir");
     let (x0xd, model) = (Arc::new(X0xd::default()), Arc::new(Model::default()));
-    let stand_in = Arc::clone(&x0xd);
-    let x0xd_url = serve(move |what, body| {
-        let stand_in = Arc::clone(&stand_in);
-        async move {
-            let slow = *stand_in.slow.lock().expect("lock");
-            sleep(slow).await;
-            let (status, answer) = stand_in.answer(&what, &body);
-            (status, full(&answer))
-        }
-    })
-    .await;
+    let x0xd_url = stand_in(&x0xd).await;
     Setup {
         server: model_server(Arc::clone(&model)).await,
         lending: lending(dir.path(), &x0xd_url),
@@ -350,23 +112,6 @@ impl Friend {
         let answer = request.send().await.expect("answer");
         (answer.status().as_u16(), answer.json().await.expect("json"))
     }
-}
-
-fn client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .expect("client")
-}
-
-async fn until(what: &str, done: impl Fn() -> bool) {
-    for _ in 0..200 {
-        if done() {
-            return;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    panic!("never: {what}");
 }
 
 #[tokio::test]

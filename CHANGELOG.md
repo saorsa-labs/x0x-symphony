@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `x0x-symphony lend`, `loans` and `unlend`: lend one model on this machine to a
   friend over x0x, with an end date and daily limits. The friend reaches that
   model and nothing else, and taking it back cuts them off at once.
+- `x0x-symphony borrow` and `return`: use a model that a friend lends. An agent
+  names it with `model.loan` in `agents.yaml`, and each project lists the `loans`
+  that its jobs may use. The lender can read what a job reads, so the project's
+  git history is left out. While the lender is away the job waits, and no other
+  model takes over.
 - `x0x-symphony agents` lists the agents and local model servers on this
   machine.
 - `saorsa_sandbox::StrictPolicy` and `ConfinedChild`.

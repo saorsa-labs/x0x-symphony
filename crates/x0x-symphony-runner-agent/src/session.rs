@@ -22,6 +22,7 @@ use x0x_symphony_runner_shell::events::BoundedEventQueue;
 
 use crate::{
     acp::{short, Acp, TurnEnd},
+    borrowing::{Borrowing, Route},
     config::{AgentSpec, Listen, Protocol},
     discover::{find_program, Program},
     egress::Egress,
@@ -70,6 +71,8 @@ pub(crate) struct Session {
     later_args: Vec<String>,
     home: PrivateHome,
     gateway: Option<Gateway>,
+    /// The way to a borrowed model, open as long as this session.
+    route: Option<Route>,
     egress: Option<Egress>,
     record: Record,
     meter: Arc<Meter>,
@@ -79,6 +82,8 @@ pub(crate) struct Session {
     /// Why an earlier stop could not be confirmed. Later ones cannot either.
     doubt: Option<String>,
     /// Set when no further turn may start.
+    /// The agent attacked its watcher. No other reason may hide that.
+    tampered: bool,
     over: bool,
 }
 
@@ -117,35 +122,29 @@ impl Session {
         workspace: &Path,
         record: Record,
         meter: Arc<Meter>,
+        borrowing: Option<&Borrowing>,
     ) -> Result<Self> {
         let program = check_ready(name, &agent)?;
+        let (agent, route) = match agent.loan() {
+            Some(loan) => {
+                let route = borrow(loan, borrowing, &meter).await?;
+                let mut agent = AgentSpec::clone(&agent);
+                agent.model = Some(route.model());
+                (Arc::new(agent), Some(route))
+            }
+            None => (agent, None),
+        };
         let workspace =
             std::fs::canonicalize(workspace).map_err(|source| Error::io(workspace, source))?;
         let home = PrivateHome::create()?;
         let home_path = home.path().to_owned();
 
         let mut policy = sandbox_for(&agent, Some(&program), tool_folders, &workspace, &home_path)?;
-        let gateway = match &agent.model {
-            Some(model) => {
-                let log = record.clone();
-                let refused: crate::gateway::OnRefused = Arc::new(move |kind, name| {
-                    log.activity(&json!({"type": kind, kind: short(name), "allowed": false}));
-                });
-                let meter = Arc::clone(&meter);
-                let (allow, headers) = (&agent.allow, &agent.forward_headers);
-                Some(Gateway::open(model, allow, headers, meter, refused).await?)
-            }
-            None => None,
-        };
-        let egress = if agent.hosts.is_empty() {
-            None
-        } else {
-            let log = record.clone();
-            let report: crate::egress::Report = Arc::new(move |host, allowed| {
-                log.activity(&json!({"type": "connection", "host": host, "allowed": allowed}));
-            });
-            Some(Egress::open(&agent.hosts, report).await?)
-        };
+        let gateway = open_gateway(&agent, &record, &meter).await?;
+        let egress = open_egress(&agent, &record).await?;
+        if let Some(borrowing) = borrowing {
+            policy = policy.secret(&borrowing.file())?;
+        }
         if agent.listen == Listen::Allow {
             policy = policy.listen();
         }
@@ -187,7 +186,11 @@ impl Session {
         let later_args = fill_all(&agent.later_args);
         let plan = CommandPlan::new(program.path.display().to_string(), args, workspace, env);
 
-        record.activity(&job_terms(&agent, &meter));
+        let mut terms = job_terms(&agent, &meter);
+        if let Some(route) = &route {
+            terms["lent_by"] = json!(route.lender());
+        }
+        record.activity(&terms);
         let mut session = Self {
             _clock: meter.start(),
             meter,
@@ -197,15 +200,19 @@ impl Session {
             later_args,
             home,
             gateway,
+            route,
             egress,
             record,
             running: None,
             doubt: None,
+            tampered: false,
             over: false,
         };
         if session.agent.protocol == Protocol::Acp {
             session.launch().await?;
             if let Err(error) = session.connect().await {
+                session.over = true;
+                session.ask_lender().await;
                 let reached = session.meter.reached.borrow().clone();
                 let error = reached.map_or(error, Error::LimitReached);
                 // What may still be running matters more than why.
@@ -221,6 +228,10 @@ impl Session {
     }
 
     async fn launch(&mut self) -> Result<()> {
+        // A borrowed model can be given back before the agent has begun.
+        if let Some(why) = self.meter.reached.borrow().clone() {
+            return Err(Error::LimitReached(why));
+        }
         let mut child = ConfinedChild::launch(&self.policy, &self.plan, self.home.path()).await?;
         let streams = child.child();
         let (Some(input), Some(output), Some(errors)) = (
@@ -254,11 +265,16 @@ impl Session {
             input: Some(input),
         }) = running.talk.take()
         {
-            let acp = timeout(START_LIMIT, Acp::connect(output, input, &workspace, model))
-                .await
-                .map_err(|_elapsed| {
+            let mut reached = self.meter.reached.subscribe();
+            let stopped = async { drop(reached.wait_for(Option::is_some).await) };
+            let connecting = timeout(START_LIMIT, Acp::connect(output, input, &workspace, model));
+            let acp = tokio::select! {
+                biased;
+                () = stopped => return Err(Error::Protocol("it was stopped".to_owned())),
+                acp = connecting => acp.map_err(|_elapsed| {
                     Error::Protocol("it was not ready within a minute".to_owned())
-                })??;
+                })??,
+            };
             running.talk = Some(Talk::Acp(Box::new(acp)));
         }
         Ok(())
@@ -322,12 +338,15 @@ impl Session {
         };
         let end = match ended {
             Ok(end) => self.check_end(end).await,
-            Err(why) => {
-                self.over = true;
-                Ok(explain(why, limit))
-            }
+            Err(why) => Ok(self.interrupt(why)),
         };
         let end = self.explain_missing_model(end);
+        let went_wrong = end.as_ref().map_or(true, |end| {
+            matches!(end.status, TurnStatus::Failed | TurnStatus::TimedOut)
+        });
+        if went_wrong {
+            self.ask_lender().await;
+        }
         let end = self.explain_limit(end);
         self.finish_turn(end).await
     }
@@ -344,9 +363,43 @@ impl Session {
         {
             return end;
         }
-        self.over = true;
-        let limit = self.agent.turn_timeout();
-        Ok(explain(Interruption::LimitReached(why), limit))
+        if self.tampered {
+            return end;
+        }
+        Ok(self.interrupt(Interruption::LimitReached(why)))
+    }
+
+    /// A lender's machine may go to sleep in the middle of a job. Then the job
+    /// waits, and has not failed. Call it when something went wrong: the agent
+    /// may have given up before its request was answered, so only the lender
+    /// can tell.
+    async fn ask_lender(&self) {
+        let Some(route) = &self.route else {
+            return;
+        };
+        if self.tampered || self.meter.reached.borrow().is_some() {
+            return;
+        }
+        if self.over {
+            // The agent may still run, and this can take a while.
+            for way_out in self.cutters() {
+                way_out.abort();
+            }
+        }
+        let gateway = self.gateway.as_ref();
+        let last = gateway.and_then(|gateway| *gateway.last_answer.borrow());
+        let unanswered = last.filter(|status| {
+            status.is_server_error() || *status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        });
+        let why = route.problem().await.or_else(|| {
+            let status = unanswered?;
+            Some(format!(
+                "the lender is there, but the borrowed model did not answer ({status})"
+            ))
+        });
+        if let Some(why) = why {
+            self.meter.wait(why);
+        }
     }
 
     /// Agents rarely say why their model did not answer. The gateway may know.
@@ -405,8 +458,13 @@ impl Session {
             Some(problem) if end.status == TurnStatus::Failed => Interruption::SignIn(problem),
             _ => return Ok(end),
         };
+        Ok(self.interrupt(why))
+    }
+
+    fn interrupt(&mut self, why: Interruption) -> TurnEnd {
         self.over = true;
-        Ok(explain(why, self.agent.turn_timeout()))
+        self.tampered |= matches!(why, Interruption::HelperGone);
+        explain(why, self.agent.turn_timeout())
     }
 
     /// Stop what has to stop after a turn. A turn whose agent may still be
@@ -454,6 +512,7 @@ impl Session {
         if let Some(egress) = self.egress.take() {
             egress.door.close().await;
         }
+        self.route = None;
     }
 
     /// Stop the agent and everything it started. The ways out close first, so
@@ -511,6 +570,46 @@ impl Session {
             None => report,
         }
     }
+}
+
+async fn open_gateway(
+    agent: &AgentSpec,
+    record: &Record,
+    meter: &Arc<Meter>,
+) -> Result<Option<Gateway>> {
+    let Some(model) = &agent.model else {
+        return Ok(None);
+    };
+    let log = record.clone();
+    let refused: crate::gateway::OnRefused = Arc::new(move |kind, name| {
+        log.activity(&json!({"type": kind, kind: short(name), "allowed": false}));
+    });
+    let (allow, headers) = (&agent.allow, &agent.forward_headers);
+    let gateway = Gateway::open(model, allow, headers, Arc::clone(meter), refused);
+    gateway.await.map(Some)
+}
+
+async fn open_egress(agent: &AgentSpec, record: &Record) -> Result<Option<Egress>> {
+    if agent.hosts.is_empty() {
+        return Ok(None);
+    }
+    let log = record.clone();
+    let report: crate::egress::Report = Arc::new(move |host, allowed| {
+        log.activity(&json!({"type": "connection", "host": host, "allowed": allowed}));
+    });
+    Egress::open(&agent.hosts, report).await.map(Some)
+}
+
+/// Open the way to a borrowed model. If that is not possible now, the job waits.
+async fn borrow(loan: &str, borrowing: Option<&Borrowing>, meter: &Arc<Meter>) -> Result<Route> {
+    let opened = match borrowing {
+        Some(borrowing) => borrowing.open(loan, meter).await,
+        None => Err("this daemon cannot use borrowed models. Its log says why".to_owned()),
+    };
+    opened.map_err(|why| {
+        meter.wait(why.clone());
+        Error::LimitReached(why)
+    })
 }
 
 /// What the job may do, for the proof.

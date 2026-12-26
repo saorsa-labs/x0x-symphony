@@ -26,6 +26,7 @@ pub(crate) async fn run(
     workspace: &Path,
     command: &[String],
     limit: Duration,
+    loans: Option<&Path>,
 ) -> Result<CheckOutcome> {
     let Some(program) = command.first() else {
         return Err(Error::config("check", "is empty"));
@@ -37,7 +38,10 @@ pub(crate) async fn run(
     let workspace =
         std::fs::canonicalize(workspace).map_err(|source| Error::io(workspace, source))?;
     let home = PrivateHome::create()?;
-    let policy = sandbox_for(agent, None, tool_folders, &workspace, home.path())?;
+    let mut policy = sandbox_for(agent, None, tool_folders, &workspace, home.path())?;
+    if let Some(loans) = loans {
+        policy = policy.secret(loans)?;
+    }
     let env = environment(None, tool_folders, home.path())?;
     let plan = CommandPlan::new("/usr/bin/env", command.to_vec(), workspace, env);
     let mut child = ConfinedChild::launch(&policy, &plan, home.path()).await?;

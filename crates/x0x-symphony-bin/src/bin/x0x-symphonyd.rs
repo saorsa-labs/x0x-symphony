@@ -23,7 +23,7 @@ use x0x_symphony_orchestrator::{
     reap_old_proofs, Clock, DispatchEvent, Orchestrator, SystemClock, TrustClient, X0xdTrustClient,
     DISPATCH_EVENT_CHANNEL_CAPACITY,
 };
-use x0x_symphony_runner_agent::lending::Lending;
+use x0x_symphony_runner_agent::{borrowing::Borrowing, lending::Lending};
 use x0x_symphony_signing::{SigningClient, SigningPolicy, TrustedKeyResolver, X0xdClient};
 use x0x_symphony_tracker_x0x_crdt::{WorkerViewProvider, X0xCrdtTracker};
 use x0x_symphony_workspace::Manager;
@@ -75,9 +75,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
     }
     let api_token = auth::load_or_generate_api_token(&data_dir).await?;
     let (agent_id, signing_client) = build_signing_identity(&workflow).await?;
+    let borrowing = open_borrowing(&data_dir, &workflow.signing.x0xd_url).await;
     let runner = Arc::new(
         ConfiguredRunner::from_workflow(&workflow.definition.config, &data_dir)
-            .context("runner configuration did not resolve")?,
+            .context("runner configuration did not resolve")?
+            .with_borrowing(borrowing.clone()),
     );
     let local_worker_card = local_worker_card_template(&workflow, &runner, agent_id.clone());
     let worker_discovery = build_worker_discovery(
@@ -93,7 +95,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         worker_discovery.clone(),
     )?;
     let workspace = Arc::new(
-        workspace_manager(&workflow.workspace, &data_dir)
+        workspace_manager(&workflow.workspace, &data_dir, &runner)
             .context("failed to initialize workspace manager")?,
     );
     let orchestrator_config = workflow
@@ -139,6 +141,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         data_dir: data_dir.clone(),
         workspace,
         lending: lending.clone(),
+        borrowing: borrowing.clone(),
     });
     info!(
         bind = %bound.actual_addr,
@@ -149,7 +152,19 @@ async fn run(args: Args) -> anyhow::Result<()> {
         "x0x-symphonyd started"
     );
 
-    serve(orchestrator, bound.listener, app, lending).await
+    serve(orchestrator, bound.listener, app, lending, borrowing).await
+}
+
+/// Read what friends lend us. Only jobs that use it depend on it, so the daemon
+/// goes on if this fails.
+async fn open_borrowing(data_dir: &Path, x0xd_url: &str) -> Option<Borrowing> {
+    let borrowing = Borrowing::new(data_dir, x0xd_url, x0xd_api_token())
+        .inspect_err(|error| warn!(%error, "this daemon borrows no models"))
+        .ok()?;
+    if let Err(error) = borrowing.tidy().await {
+        warn!(%error, "ways to lenders that an earlier daemon opened may still be open");
+    }
+    Some(borrowing)
 }
 
 /// Open the models lent to friends, and look after them from now on. Jobs do
@@ -171,6 +186,7 @@ async fn serve(
     listener: TcpListener,
     app: axum::Router,
     lending: Option<Arc<Lending>>,
+    borrowing: Option<Borrowing>,
 ) -> anyhow::Result<()> {
     let shutdown_orchestrator = orchestrator.clone();
     let shutdown = async move {
@@ -184,12 +200,24 @@ async fn serve(
         result = orchestrator.run() => result.map(drop).context("orchestrator failed"),
         result = server => result.context("HTTP server failed"),
     };
-    if let Some(lending) = lending {
-        // x0xd may be gone too, and must not hold us up.
-        let closed = tokio::time::timeout(CLOSE_LIMIT, lending.close()).await;
-        if closed.is_err() {
-            warn!("x0xd was not told in time that the loans are closed");
-        }
+    let closing = async {
+        let lent = async {
+            if let Some(lending) = lending {
+                lending.close().await;
+            }
+        };
+        let borrowed = async {
+            if let Some(borrowing) = borrowing {
+                if let Err(error) = borrowing.close().await {
+                    warn!(%error, "a way to a lender stays open until the next start");
+                }
+            }
+        };
+        tokio::join!(lent, borrowed)
+    };
+    // x0xd may be gone too, and must not hold us up.
+    if tokio::time::timeout(CLOSE_LIMIT, closing).await.is_err() {
+        warn!("x0xd was not told in time that the loans are closed");
     }
     result
 }
@@ -228,6 +256,7 @@ struct AppComponents {
     data_dir: PathBuf,
     workspace: Arc<Manager>,
     lending: Option<Arc<Lending>>,
+    borrowing: Option<Borrowing>,
 }
 
 fn build_app(components: AppComponents) -> axum::Router {
@@ -246,6 +275,7 @@ fn build_app(components: AppComponents) -> axum::Router {
     .with_data_dir(components.data_dir)
     .with_results(components.workspace.results())
     .with_lending(components.lending)
+    .with_borrowing(components.borrowing)
     .with_signing_client(Some(components.signing_client))
     .with_worker_discovery(Some(api_worker_discovery))
     .with_approval_ttl(components.approval_ttl);

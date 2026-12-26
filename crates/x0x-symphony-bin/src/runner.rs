@@ -8,7 +8,7 @@ use x0x_symphony_core::{
     CheckOutcome, EventStream, IssueId, Prompt, Runner, RunnerCapabilities, SessionContext,
     SessionHandle, SymphonyError, TurnOutcome, UsageReport,
 };
-use x0x_symphony_runner_agent::{AgentRunner, AgentsConfig};
+use x0x_symphony_runner_agent::{borrowing::Borrowing, AgentRunner, AgentsConfig};
 use x0x_symphony_runner_shell::{RunnerSpec, ShellRunner};
 use x0x_symphony_workspace::{Config, Manager, Project};
 
@@ -74,11 +74,33 @@ impl ConfiguredRunner {
                 refuse_hooks(workflow)?;
             }
             let runner = AgentRunner::for_workflow(&agents, runner, data_dir)?;
+            if let Some(loan) = runner.loan() {
+                let project = workflow.pointer("/workspace/project");
+                agents.check_loan(loan, project.and_then(Value::as_str))?;
+            }
             runner.check_ready()?;
             return Ok(Self::Agent(Box::new(runner)));
         }
         let spec = RunnerSpec::from_workflow_config(workflow)?;
         Ok(Self::Shell(Box::new(ShellRunner::new(spec)?)))
+    }
+
+    /// Let agents use the models that friends lend.
+    #[must_use]
+    pub fn with_borrowing(self, borrowing: Option<Borrowing>) -> Self {
+        match self {
+            Self::Agent(runner) => Self::Agent(Box::new(runner.with_borrowing(borrowing))),
+            shell @ Self::Shell(_) => shell,
+        }
+    }
+
+    /// The name of the borrowed model that jobs use, if they do.
+    #[must_use]
+    pub fn loan(&self) -> Option<&str> {
+        match self {
+            Self::Shell(_) => None,
+            Self::Agent(runner) => runner.loan(),
+        }
     }
 
     /// Capability labels to advertise.
@@ -132,7 +154,8 @@ impl ConfiguredRunner {
 }
 
 /// Build the workspace manager. Like the agents, the project comes from the
-/// owner's file in `data_dir`; a workflow only names it.
+/// owner's file in `data_dir`; a workflow only names it. A borrowed model never
+/// gets the project's history, which can hold old secrets.
 ///
 /// # Errors
 ///
@@ -141,13 +164,18 @@ impl ConfiguredRunner {
 pub fn workspace_manager(
     workspace: &WorkspaceConfig,
     data_dir: &Path,
+    runner: &ConfiguredRunner,
 ) -> x0x_symphony_core::Result<Manager> {
     let mut config = Config::new(&workspace.root);
     if let Some(name) = &workspace.project {
         let owner = AgentsConfig::load(data_dir)?;
         let project = owner.project(name)?;
+        let mut copied = Project::new(&project.folder, project.history);
+        if runner.loan().is_some() {
+            copied = copied.without_history();
+        }
         config = config
-            .with_project(Project::new(&project.folder, project.history))
+            .with_project(copied)
             .with_results(data_dir.join("results"));
     }
     Manager::new(config).map_err(|error| SymphonyError::Workspace(error.to_string()))
@@ -222,7 +250,9 @@ mod tests {
                 root: dir.path().join("jobs"),
                 project: project.map(str::to_owned),
             };
-            workspace_manager(&workspace, dir.path())
+            let shell = json!({"runner": {"kind": "shell", "command": "/bin/echo"}});
+            let runner = ConfiguredRunner::from_workflow(&shell, dir.path()).expect("runner");
+            workspace_manager(&workspace, dir.path(), &runner)
         };
         let saves_work = |project| manager(project).expect("manager").results().is_some();
         assert!(!saves_work(None));
@@ -231,6 +261,66 @@ mod tests {
             let error = manager(Some(unknown)).expect_err("not the owner's");
             assert!(error.to_string().contains("known: app"), "{error}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_lender_sees_only_what_the_owner_allows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).expect("folder");
+        let git = |args: &[&str]| {
+            let mut git = std::process::Command::new("git");
+            git.args(["-c", "user.name=t", "-c", "user.email=t@localhost"]);
+            assert!(git
+                .current_dir(&app)
+                .args(args)
+                .status()
+                .expect("git")
+                .success());
+        };
+        git(&["init", "--quiet"]);
+        for text in ["an old password", "nothing"] {
+            std::fs::write(app.join("file"), text).expect("file");
+            git(&["add", "."]);
+            git(&["commit", "--quiet", "-m", text]);
+        }
+        let owner = |loans: &str| {
+            let yaml = format!(
+                "agents: {{test: {{programs: [/bin/sh], protocol: lines, \
+                 allow: ['POST /chat/completions'], model: {{loan: kestrel}}}}}}\n\
+                 projects: {{app: {{folder: {app:?}, loans: [{loans}]}}}}"
+            );
+            std::fs::write(dir.path().join("agents.yaml"), yaml).expect("owner file");
+        };
+        let agent = json!({"kind": "agent", "agent": "test"});
+        let make = |workspace: Value| {
+            let workflow = json!({"runner": agent, "workspace": workspace});
+            ConfiguredRunner::from_workflow(&workflow, dir.path())
+        };
+        owner("");
+        let refused = make(json!({"project": "app"})).err().expect("not allowed");
+        assert!(refused.to_string().contains("projects.app.loans"));
+        owner("kestrel");
+        assert!(make(json!({})).is_err(), "no project, so nobody allowed it");
+        // It is not borrowed yet. Then jobs wait, and the daemon starts.
+        let runner = make(json!({"project": "app"})).expect("runner");
+        let workspace = WorkspaceConfig {
+            root: dir.path().join("jobs"),
+            project: Some("app".to_owned()),
+        };
+        let manager = workspace_manager(&workspace, dir.path(), &runner).expect("manager");
+        let todo = x0x_symphony_core::IssueState::new("todo").expect("state");
+        let id = IssueId::new("XSY-1").expect("id");
+        let issue = x0x_symphony_core::Issue::new(id, "XSY-1", "t", todo, "2026-12-26T12:00:00Z");
+        let job = manager
+            .create_for_issue(&issue.expect("issue"))
+            .expect("job");
+        let log = std::process::Command::new("git")
+            .current_dir(&job.path)
+            .args(["log", "--format=%s"])
+            .output();
+        assert_eq!(log.expect("git").stdout, b"Start of the job\n");
     }
 
     #[test]

@@ -6,7 +6,10 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use x0x_symphony_core::{ApprovalEvent, ApprovalVerdict, Issue, IssueDraft, WorkerCard};
-use x0x_symphony_runner_agent::lending::{LoanView, NewLoan};
+use x0x_symphony_runner_agent::{
+    borrowing::{BorrowedView, Borrowings, NewBorrow, OfferTerms},
+    lending::{LoanView, NewLoan},
+};
 use x0x_symphony_workspace::{Kept, Review};
 
 use crate::{
@@ -304,6 +307,43 @@ impl SymphonyClient {
     /// Returns [`enum@Error`] for transport, status, or decoding failures.
     pub async fn discard(&self, id: &str) -> Result<DiscardResponse> {
         self.delete_json(&format!("/symphony/tasks/{id}/work"))
+            .await
+    }
+
+    /// Fetch what friends offer, and what is borrowed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn borrowed(&self) -> Result<Borrowings> {
+        self.get_json("/symphony/borrowed").await
+    }
+
+    /// Ask the lender of an offer for its terms.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn offer(&self, id: &str) -> Result<OfferTerms> {
+        self.get_json(&format!("/symphony/offers/{id}")).await
+    }
+
+    /// Take an offer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn borrow_model(&self, wish: &NewBorrow) -> Result<BorrowedView> {
+        self.post_json("/symphony/borrowed", wish).await
+    }
+
+    /// Give a borrowed model back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`enum@Error`] for transport, status, or decoding failures.
+    pub async fn return_model(&self, name: &str) -> Result<()> {
+        self.delete_json(&format!("/symphony/borrowed/{name}"))
             .await
     }
 
