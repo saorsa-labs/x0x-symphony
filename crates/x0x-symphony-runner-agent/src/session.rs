@@ -299,8 +299,6 @@ impl Session {
     }
 
     /// Agents rarely say why their model did not answer. The gateway may know.
-    /// This is a failed turn and never an error, which would end the daemon's
-    /// work on other issues too.
     fn explain_missing_model(&self, end: Result<TurnEnd>) -> Result<TurnEnd> {
         // Taken, so that it cannot explain a later turn.
         let problem = self
