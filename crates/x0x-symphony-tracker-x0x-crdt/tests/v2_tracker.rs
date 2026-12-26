@@ -730,6 +730,10 @@ async fn v2_block_requeue_path_drives_c6_gate() -> TestResult {
         .fetch_by_ids(std::slice::from_ref(&issue.id))
         .await?;
     assert_eq!(blocked[0].state, IssueState::new("blocked")?);
+    assert_eq!(
+        blocked[0].extra["blocked_reason"]["code"],
+        "awaiting_approval"
+    );
     assert!(tracker.fetch_candidates(&poll_ctx()?).await?.is_empty());
 
     tracker

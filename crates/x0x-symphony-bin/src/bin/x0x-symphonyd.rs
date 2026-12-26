@@ -101,7 +101,6 @@ async fn run(args: Args) -> anyhow::Result<()> {
             .context("failed to configure x0xd trust client")?,
     );
     let api_signing_client: Arc<dyn SigningClient> = signing_client.clone();
-    let approval_signing_client: Arc<dyn SigningClient> = signing_client.clone();
     let approval_key_resolver: Arc<dyn TrustedKeyResolver> = signing_client;
     let (dispatch_events_tx, _) = broadcast::channel(DISPATCH_EVENT_CHANNEL_CAPACITY);
     let orchestrator = Arc::new(
@@ -112,7 +111,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
             Arc::new(SystemClock),
             orchestrator_config,
             trust_client,
-            Some(approval_signing_client),
+            Some(api_signing_client.clone()),
             Some(approval_key_resolver),
         )
         .with_event_tx(dispatch_events_tx),
@@ -132,6 +131,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         signing_client: api_signing_client,
         worker_discovery,
         approval_ttl: workflow.security.approval_ttl,
+        data_dir: data_dir.clone(),
     });
     let bound = bind_http(bind_addr, &data_dir).await?;
     info!(
@@ -193,6 +193,7 @@ struct AppComponents {
     signing_client: Arc<dyn SigningClient>,
     worker_discovery: Arc<workers::WorkerDiscovery>,
     approval_ttl: Duration,
+    data_dir: PathBuf,
 }
 
 fn build_app(components: AppComponents) -> axum::Router {
@@ -208,6 +209,7 @@ fn build_app(components: AppComponents) -> axum::Router {
         Some(orchestrator_handle),
     )
     .with_proofs_dir(components.proofs_dir)
+    .with_data_dir(components.data_dir)
     .with_signing_client(Some(components.signing_client))
     .with_worker_discovery(Some(api_worker_discovery))
     .with_approval_ttl(components.approval_ttl);

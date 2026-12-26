@@ -30,6 +30,9 @@ pub enum Error {
     /// The owner has to sign in again before this agent can work.
     #[error("sign in again: {0}")]
     SignIn(String),
+    /// The job may not use any more.
+    #[error("{0}")]
+    LimitReached(String),
     /// The sandbox refused or failed.
     #[error(transparent)]
     Sandbox(#[from] saorsa_sandbox::Error),
@@ -71,6 +74,9 @@ impl Error {
 
 impl From<Error> for SymphonyError {
     fn from(value: Error) -> Self {
-        Self::Runner(value.to_string())
+        match value {
+            Error::LimitReached(why) => Self::LimitReached(why),
+            other => Self::Runner(other.to_string()),
+        }
     }
 }

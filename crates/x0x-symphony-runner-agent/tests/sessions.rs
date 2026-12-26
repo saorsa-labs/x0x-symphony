@@ -8,9 +8,10 @@ use serde_json::json;
 use x0x_symphony_core::{Issue, IssueId, IssueState, Runner, SessionContext};
 use x0x_symphony_runner_agent::{AgentRunner, AgentsConfig};
 
-fn runner(yaml: &str) -> AgentRunner {
+fn runner(yaml: &str, data: &Path) -> AgentRunner {
     let config = AgentsConfig::from_owner_yaml(yaml).expect("agents");
-    AgentRunner::for_workflow(&config, &json!({"kind": "agent", "agent": "test"})).expect("runner")
+    let workflow = json!({"kind": "agent", "agent": "test"});
+    AgentRunner::for_workflow(&config, &workflow, data).expect("runner")
 }
 
 fn context(workspace: &Path) -> SessionContext {
@@ -24,8 +25,10 @@ fn context(workspace: &Path) -> SessionContext {
 #[tokio::test]
 async fn without_a_sandbox_nothing_runs() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let runner =
-        runner("agents: {test: {programs: [sh], protocol: lines, args: [-c, 'touch ran']}}");
+    let runner = runner(
+        "agents: {test: {programs: [sh], protocol: lines, args: [-c, 'touch ran']}}",
+        dir.path(),
+    );
     assert!(runner.start_session(context(dir.path())).await.is_err());
     assert!(!dir.path().join("ran").exists());
 }
@@ -44,7 +47,8 @@ mod macos {
         net::TcpListener,
     };
     use x0x_symphony_core::{
-        CheckOutcome, Prompt, RunnerEventKind, SessionHandle, TurnOutcome, TurnStatus,
+        CheckOutcome, Prompt, RunnerEventKind, SessionHandle, SymphonyError, TurnOutcome,
+        TurnStatus,
     };
     use x0x_symphony_runner_agent::StopReport;
 
@@ -71,6 +75,7 @@ done
 
     struct Rig {
         dir: tempfile::TempDir,
+        data: tempfile::TempDir,
         runner: Arc<AgentRunner>,
         session: SessionHandle,
         events: Arc<Mutex<Vec<(RunnerEventKind, String)>>>,
@@ -85,7 +90,8 @@ done
             let yaml = format!(
                 "agents: {{test: {{programs: [/bin/sh], args: ['{{workspace}}/agent.sh'], protocol: {protocol}{extra}}}}}"
             );
-            let runner = Arc::new(runner(&yaml));
+            let data = tempfile::tempdir().expect("data folder");
+            let runner = Arc::new(runner(&yaml, data.path()));
             let session = runner
                 .start_session(context(dir.path()))
                 .await
@@ -102,6 +108,7 @@ done
             });
             Self {
                 dir,
+                data,
                 runner,
                 session,
                 events,
@@ -163,12 +170,18 @@ done
 
     /// A model server that gives everyone the same answer and keeps requests.
     async fn model_server(status: &str) -> (u16, Arc<Mutex<Vec<String>>>) {
+        model_server_saying(status, "hello").await
+    }
+
+    async fn model_server_saying(status: &str, body: &str) -> (u16, Arc<Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
         let port = listener.local_addr().expect("address").port();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = Arc::clone(&seen);
-        let answer =
-            format!("HTTP/1.1 {status}\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let mut request = vec![0; 8192];
@@ -253,7 +266,7 @@ done
         let (keys, key) = key_file(&format!(r#"{{"key": "{sign_in}"}}"#));
         std::fs::write(keys.path().join("readme"), "open").expect("readme");
         let script = format!(
-            "curl -s -m 5 -X POST -H \"Authorization: Bearer $TOKEN\" -d hi \"$URL/chat/completions\" > through\n\
+            "curl -s -m 5 -X POST -H \"Authorization: Bearer $TOKEN\" -d '{{\"model\":\"m\"}}' \"$URL/chat/completions\" > through\n\
              curl -s -m 5 -X POST -H \"Authorization: Bearer $TOKEN\" -d hi \"$URL/admin\" > unlisted\n\
              curl -s -m 5 --noproxy '*' http://127.0.0.1:{port}/v1/chat/completions > around || echo blocked > around\n\
              env > seen; cat '{0}/readme' > readme; cat '{0}/key.json' > stolen; true",
@@ -305,7 +318,7 @@ done
             ", model: {{url: 'http://127.0.0.1:{port}/v1', id: m}}, allow: ['POST /x'], env: {{URL: '{{gateway_url}}', TOKEN: '{{gateway_token}}'}}"
         );
         // It would go on trying for a minute.
-        let turn = r#"curl -s -m 5 -X POST -H "Authorization: Bearer $TOKEN" "$URL/x" > /dev/null; sleep 60"#;
+        let turn = r#"curl -s -m 5 -X POST -d '{"model":"m"}' -H "Authorization: Bearer $TOKEN" "$URL/x" > /dev/null; sleep 60"#;
         let mut rig = Rig::acp(turn, &extra).await;
         let started = Instant::now();
         let outcome = rig.turn("go").await;
@@ -364,7 +377,7 @@ done
              allow: ['POST /x'], env: {{URL: '{{gateway_url}}', TOKEN: '{{gateway_token}}'}}",
             key.display()
         );
-        let script = "curl -s -f -m 5 -X POST -H \"Authorization: Bearer $TOKEN\" \"$URL/x\"";
+        let script = "curl -s -f -m 5 -X POST -d '{\"model\":\"m\"}' -H \"Authorization: Bearer $TOKEN\" \"$URL/x\"";
         let mut rig = Rig::start("lines", script, &extra).await;
         assert_eq!(rig.turn("go").await.status, TurnStatus::Failed);
         let again = rig
@@ -399,6 +412,70 @@ done
         assert_eq!(outcome.summary.as_deref(), Some("fine"));
     }
 
+    /// YAML for an agent with a model at `port` and the job limits `job`.
+    fn with_model(port: u16, job: &str) -> String {
+        format!(
+            ", job: {job}, model: {{url: 'http://127.0.0.1:{port}/v1', id: m}}, allow: ['POST /x'], env: {{URL: '{{gateway_url}}', TOKEN: '{{gateway_token}}'}}"
+        )
+    }
+
+    const ASK: &str = r#"curl -s -m 5 -X POST -d '{"model":"m"}' -H "Authorization: Bearer $TOKEN" "$URL/x" >> answers; echo >> answers"#;
+
+    #[tokio::test]
+    async fn a_job_that_keeps_asking_is_stopped_for_good() {
+        let (port, requests) =
+            model_server_saying("200 OK", r#"{"usage":{"total_tokens":4}}"#).await;
+        let extra = with_model(port, "{model_calls: 3}");
+        let script = format!("sleep 300 & echo $! > pid; while true; do {ASK}; done");
+        let mut rig = Rig::start("lines", &script, &extra).await;
+        let outcome = rig.turn("go").await;
+        assert_eq!(outcome.status, TurnStatus::LimitReached);
+        let summary = outcome.summary.expect("summary");
+        assert!(summary.contains("its 3 model calls"), "{summary}");
+        assert_eq!(requests.lock().expect("log").len(), 3);
+        assert!(!alive(&rig.file("pid")));
+        assert!(rig.file("answers").contains("total_tokens"), "work is kept");
+        rig.seen(RunnerEventKind::Activity, r#""type":"terms""#)
+            .await;
+        assert!(rig.stop().await.is_confirmed());
+        let log = rig
+            .seen(RunnerEventKind::Activity, r#""type":"used""#)
+            .await;
+        assert!(
+            log.contains(r#""model_calls":3"#) && log.contains(r#""tokens":12"#),
+            "{log}"
+        );
+
+        // Another attempt, or a daemon that has started again, goes on counting.
+        let again = rig.runner.start_session(context(rig.dir.path())).await;
+        assert!(matches!(again, Err(SymphonyError::LimitReached(why)) if why == summary));
+        rig.runner
+            .job_done(&IssueId::new("ISSUE-1").expect("id"))
+            .await;
+        let next = rig.runner.start_session(context(rig.dir.path())).await;
+        assert!(next.is_ok(), "work that was handed over does not count");
+        assert!(rig.data.path().join("jobs").is_dir());
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_gives_up_at_the_limit_has_not_failed() {
+        let (port, _requests) = model_server_saying("200 OK", "{}").await;
+        let turn = format!("{ASK}; {ASK}; finish refusal");
+        let mut rig = Rig::acp(&turn, &with_model(port, "{model_calls: 1}")).await;
+        assert_eq!(rig.turn("go").await.status, TurnStatus::LimitReached);
+        assert!(rig.stop().await.is_confirmed());
+        // Finishing with the last call is fine.
+        let turn = format!("{ASK}; text done; finish end_turn");
+        let mut rig = Rig::acp(&turn, &with_model(port, "{model_calls: 1}")).await;
+        assert_eq!(rig.turn("go").await.status, TurnStatus::Succeeded);
+        // A server that states no tokens cannot serve a job with a token limit.
+        let turn = format!("{ASK}; sleep 20; finish end_turn");
+        let mut rig = Rig::acp(&turn, &with_model(port, "{tokens: 1000}")).await;
+        let outcome = rig.turn("go").await;
+        assert_eq!(outcome.status, TurnStatus::LimitReached);
+        assert!(outcome.summary.expect("summary").contains("without saying"));
+    }
+
     #[tokio::test]
     async fn an_agent_that_recovers_from_an_error_has_succeeded() {
         let output = ", output: {format: json, text: {where: {/t: text}, value: /v}, failed: {where: {/t: error}, value: /v}}";
@@ -427,7 +504,9 @@ done
         let outside = tempfile::tempdir().expect("tempdir");
         let secret = outside.path().join("secret");
         std::fs::write(&secret, "private").expect("secret");
-        let runner = runner("agents: {test: {programs: [/bin/sh], protocol: lines}}");
+        let data = tempfile::tempdir().expect("data folder");
+        let yaml = "agents: {test: {programs: [/bin/sh], protocol: lines}}";
+        let runner = runner(yaml, data.path());
         let check = |script: String| {
             let (runner, dir) = (&runner, dir.path());
             async move {
@@ -528,8 +607,10 @@ done
     #[tokio::test]
     async fn an_agent_that_never_answers_or_quits_is_reported() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let runner =
-            runner("agents: {test: {programs: [/bin/sh], args: [-c, 'exit 0'], protocol: acp}}");
+        let runner = runner(
+            "agents: {test: {programs: [/bin/sh], args: [-c, 'exit 0'], protocol: acp}}",
+            dir.path(),
+        );
         let error = runner
             .start_session(context(dir.path()))
             .await

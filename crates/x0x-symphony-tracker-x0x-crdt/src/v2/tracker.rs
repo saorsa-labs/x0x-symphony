@@ -326,6 +326,17 @@ impl V2Tracker {
         // The fold admitted the Open event only after full ML-DSA
         // verification — provenance is real, not asserted.
         issue.signature_provenance = Some(SignatureProvenance::verified(st.opened_by.clone()));
+        if let IssueStatusV2::Blocked { reason, .. } = &st.status {
+            let (code, message) = match reason {
+                BlockReason::AwaitingApproval => (
+                    ReleaseReasonCode::AwaitingApproval,
+                    "waits for its owner; the proof folder says more",
+                ),
+                BlockReason::Other { detail } => (ReleaseReasonCode::Other, detail.as_str()),
+            };
+            let reason = serde_json::to_value(ReleaseReason::new(code, message))?;
+            issue.extra.insert("blocked_reason".to_owned(), reason);
+        }
         // Fork evidence involving this issue's opener or current claimant
         // is attached as a read-path notice (spec: forks are diagnostics,
         // never silent).

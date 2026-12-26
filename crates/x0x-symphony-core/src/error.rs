@@ -57,6 +57,10 @@ pub enum SymphonyError {
     #[error("runner error: {0}")]
     Runner(String),
 
+    /// The job has used up what its owner allows, so trying again cannot help.
+    #[error("{0}")]
+    LimitReached(String),
+
     /// Workspace manager failure.
     #[error("workspace error: {0}")]
     Workspace(String),

@@ -56,6 +56,11 @@ pub enum Commands {
         /// Issue id to claim.
         id: String,
     },
+    /// Let a job that stopped at its limit use as much again, and go on.
+    Resume {
+        /// Issue id of the paused job.
+        id: String,
+    },
     /// Record a handoff for a claimed task.
     Handoff {
         /// Issue id to hand off.
@@ -258,6 +263,10 @@ async fn run_daemon_command(command_line: &CommandLine, command: &Commands) -> R
                 claim.id, claim.by
             )))
         }
+        Commands::Resume { id } => {
+            let resumed = client.resume(id).await?;
+            Ok(Output::success(format!("{} goes on\n", resumed.id)))
+        }
         Commands::Handoff { id, message, file } => {
             let response = client.handoff(id, message.clone(), file.clone()).await?;
             let line = if response.recorded {
@@ -454,6 +463,10 @@ fn format_task_detail(task: &Issue) -> String {
         format!("priority: {priority}"),
         format!("labels: {labels}"),
     ];
+    let blocked = task.extra.get("blocked_reason");
+    if let Some(why) = blocked.and_then(|reason| reason["message"].as_str()) {
+        lines.push(format!("blocked: {why}"));
+    }
     if let Some(claim) = &task.claim {
         lines.push(format!(
             "claim: {} heartbeat {}",

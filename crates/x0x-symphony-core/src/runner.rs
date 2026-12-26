@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 
-use crate::{Issue, IssueSource, Result};
+use crate::{Issue, IssueId, IssueSource, Result};
 
 /// Stream of structured runner events.
 ///
@@ -421,6 +421,8 @@ pub enum TurnStatus {
     TimedOut,
     /// Turn was cancelled.
     Cancelled,
+    /// The job has used up what its owner allows. Trying again cannot help.
+    LimitReached,
 }
 
 impl TurnStatus {
@@ -763,6 +765,10 @@ pub trait Runner: Send + Sync {
     ) -> Result<Option<CheckOutcome>> {
         Ok(None)
     }
+
+    /// The work on an issue was handed over. A runner that counts what a job
+    /// uses starts from nothing the next time.
+    async fn job_done(&self, _issue: &IssueId) {}
 }
 
 /// Result of [`Runner::run_check`].

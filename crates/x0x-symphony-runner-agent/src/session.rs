@@ -28,6 +28,7 @@ use crate::{
     gateway::Gateway,
     output::{Format, Lines, OutputSpec, Tail},
     permission::Decider,
+    terms::{Clock, Meter},
     Error, Result,
 };
 
@@ -69,6 +70,9 @@ pub(crate) struct Session {
     gateway: Option<Gateway>,
     egress: Option<Egress>,
     record: Record,
+    meter: Arc<Meter>,
+    /// Counts the job's time for as long as this session exists.
+    _clock: Clock,
     running: Option<Running>,
     /// Why an earlier stop could not be confirmed. Later ones cannot either.
     doubt: Option<String>,
@@ -98,6 +102,7 @@ enum Interruption {
     Cancelled,
     TimedOut,
     SignIn(String),
+    LimitReached(String),
     HelperGone,
 }
 
@@ -109,6 +114,7 @@ impl Session {
         tool_folders: &[PathBuf],
         workspace: &Path,
         record: Record,
+        meter: Arc<Meter>,
     ) -> Result<Self> {
         let program = check_ready(name, &agent)?;
         let workspace =
@@ -118,7 +124,17 @@ impl Session {
 
         let mut policy = sandbox_for(&agent, Some(&program), tool_folders, &workspace, &home_path)?;
         let gateway = match &agent.model {
-            Some(model) => Some(Gateway::open(model, &agent.allow, &agent.forward_headers).await?),
+            Some(model) => {
+                let log = record.clone();
+                let refused: crate::gateway::OnRefusedModel = Arc::new(move |model| {
+                    log.activity(
+                        &json!({"type": "model", "model": short(model), "allowed": false}),
+                    );
+                });
+                let meter = Arc::clone(&meter);
+                let (allow, headers) = (&agent.allow, &agent.forward_headers);
+                Some(Gateway::open(model, allow, headers, meter, refused).await?)
+            }
             None => None,
         };
         let egress = if agent.hosts.is_empty() {
@@ -166,7 +182,10 @@ impl Session {
         let args = agent.args.iter().map(|arg| fill.apply(arg)).collect();
         let plan = CommandPlan::new(program.path.display().to_string(), args, workspace, env);
 
+        record.activity(&job_terms(&agent, &meter));
         let mut session = Self {
+            _clock: meter.start(),
+            meter,
             agent,
             policy,
             plan,
@@ -181,6 +200,8 @@ impl Session {
         if session.agent.protocol == Protocol::Acp {
             session.launch().await?;
             if let Err(error) = session.connect().await {
+                let reached = session.meter.reached.borrow().clone();
+                let error = reached.map_or(error, Error::LimitReached);
                 // What may still be running matters more than why.
                 return Err(match session.stop().await {
                     StopReport::Confirmed { .. } => error,
@@ -257,6 +278,7 @@ impl Session {
             .gateway
             .as_ref()
             .map(|gateway| gateway.sign_in_problem.subscribe());
+        let mut reached = self.meter.reached.subscribe();
         let Some(Running {
             child,
             talk: Some(talk),
@@ -284,7 +306,7 @@ impl Session {
         };
         let ended = tokio::select! {
             biased;
-            why = interrupted(child, cancel, sign_in.as_mut(), &exited, limit) => Err(why),
+            why = interrupted(child, cancel, sign_in.as_mut(), &mut reached, &exited, limit) => Err(why),
             result = work => Ok(result),
         };
         let end = match ended {
@@ -295,7 +317,25 @@ impl Session {
             }
         };
         let end = self.explain_missing_model(end);
+        let end = self.explain_limit(end);
         self.finish_turn(end).await
+    }
+
+    /// An agent that is refused more may give up by itself, for reasons of its
+    /// own.
+    fn explain_limit(&mut self, end: Result<TurnEnd>) -> Result<TurnEnd> {
+        let Some(why) = self.meter.reached.borrow().clone() else {
+            return end;
+        };
+        if end
+            .as_ref()
+            .is_ok_and(|end| end.status == TurnStatus::Succeeded)
+        {
+            return end;
+        }
+        self.over = true;
+        let limit = self.agent.turn_timeout();
+        Ok(explain(Interruption::LimitReached(why), limit))
     }
 
     /// Agents rarely say why their model did not answer. The gateway may know.
@@ -380,6 +420,7 @@ impl Session {
     async fn close_doors(&mut self) {
         if let Some(gateway) = self.gateway.take() {
             gateway.door.close().await;
+            self.meter.settled().await;
         }
         if let Some(egress) = self.egress.take() {
             egress.door.close().await;
@@ -392,6 +433,14 @@ impl Session {
         self.close_doors().await;
         let report = self.stop_agent().await;
         self.home.delete().await;
+        let used = self.meter.used();
+        self.record.activity(&json!({
+            "type": "used",
+            "running_ms": used.running_ms,
+            "model_calls": used.model_calls,
+            "tokens": used.tokens,
+            "uncounted_answers": used.uncounted_answers,
+        }));
         report
     }
 
@@ -433,6 +482,30 @@ impl Session {
             None => report,
         }
     }
+}
+
+/// What the job may do, for the proof.
+fn job_terms(agent: &AgentSpec, meter: &Meter) -> Value {
+    let models: Vec<&String> = agent
+        .model
+        .iter()
+        .flat_map(|model| std::iter::once(&model.id).chain(&model.also))
+        .collect();
+    let used = meter.used();
+    json!({
+        "type": "terms",
+        "minutes": agent.job.minutes,
+        "model_calls": agent.job.model_calls,
+        "tokens": agent.job.tokens,
+        "models": models,
+        "hosts": agent.hosts,
+        "permissions": agent.permissions,
+        "used_before": {
+            "running_ms": used.running_ms,
+            "model_calls": used.model_calls,
+            "tokens": used.tokens,
+        },
+    })
 }
 
 /// Everything that can be known before a job arrives: is there a sandbox, a
@@ -507,6 +580,7 @@ async fn interrupted(
     child: &mut ConfinedChild,
     cancel: &mut watch::Receiver<bool>,
     sign_in: Option<&mut watch::Receiver<Option<String>>>,
+    reached: &mut watch::Receiver<Option<String>>,
     exited: &watch::Sender<bool>,
     limit: Duration,
 ) -> Interruption {
@@ -526,19 +600,26 @@ async fn interrupted(
         }
     };
     let sign_in = async {
-        if let Some(problem) = sign_in {
-            if let Ok(problem) = problem.wait_for(Option::is_some).await {
-                return problem.clone().unwrap_or_default();
-            }
+        match sign_in {
+            Some(problem) => told(problem).await,
+            None => std::future::pending().await,
         }
-        std::future::pending().await
     };
     tokio::select! {
         _ = cancel.wait_for(|cancelled| *cancelled) => Interruption::Cancelled,
         problem = sign_in => Interruption::SignIn(problem),
+        why = told(reached) => Interruption::LimitReached(why),
         () = sleep(limit) => Interruption::TimedOut,
         () = watch => Interruption::HelperGone,
     }
+}
+
+/// Wait until there is something to say.
+async fn told(news: &mut watch::Receiver<Option<String>>) -> String {
+    if let Ok(text) = news.wait_for(Option::is_some).await {
+        return text.clone().unwrap_or_default();
+    }
+    std::future::pending().await
 }
 
 fn explain(why: Interruption, limit: Duration) -> TurnEnd {
@@ -552,6 +633,7 @@ fn explain(why: Interruption, limit: Duration) -> TurnEnd {
             let problem = problem.trim_start_matches("sign in again: ");
             (TurnStatus::Failed, format!("sign in again: {problem}"))
         }
+        Interruption::LimitReached(why) => (TurnStatus::LimitReached, why),
         Interruption::HelperGone => (
             TurnStatus::Failed,
             "stopped: the agent interfered with the process that watches it".to_owned(),

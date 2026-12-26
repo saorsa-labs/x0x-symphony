@@ -28,8 +28,8 @@ use x0x_symphony_core::{
     CheckOutcome, Claim, EventStream, Handoff, Hook, HookEnv, HookOutcome, HookStatus, Issue,
     IssueId, IssueState, LifecycleHooks, PollContext, Prompt, ReleaseReason, ReleaseReasonCode,
     Result as CoreResult, Runner, RunnerCapabilities, RunnerEvent, RunnerEventKind, SessionContext,
-    SessionHandle, SessionId, Shard, SignatureEnvelope, SignatureProvenance, Tracker, TurnOutcome,
-    TurnStatus, UsageReport, ValidationStatus, Workspace, WorkspaceHandle,
+    SessionHandle, SessionId, Shard, SignatureEnvelope, SignatureProvenance, SymphonyError,
+    Tracker, TurnOutcome, TurnStatus, UsageReport, ValidationStatus, Workspace, WorkspaceHandle,
     APPROVAL_CONSUMED_CONTEXT, APPROVAL_CONTEXT, SIGN_ALGORITHM,
 };
 use x0x_symphony_orchestrator::{
@@ -40,7 +40,7 @@ use x0x_symphony_orchestrator::{
 use x0x_symphony_signing::{
     AgentInfo, SignResponse, SigningClient, SigningError, TrustedKeyResolver, VerifyOutcome,
 };
-use x0x_symphony_workspace::{Config as WorkspaceConfig, Manager};
+use x0x_symphony_workspace::{Config as WorkspaceConfig, Manager, Project};
 
 fn make_issue(id: &str, state: &str) -> Result<Issue, Box<dyn Error>> {
     Ok(Issue::new(
@@ -441,6 +441,7 @@ impl Runner for EventfulRunner {
                     TurnStatus::Failed => "exit_code=7",
                     TurnStatus::TimedOut => "turn timed out",
                     TurnStatus::Cancelled => "turn cancelled",
+                    TurnStatus::LimitReached => "limit reached",
                 },
             ),
         )
@@ -622,6 +623,124 @@ impl Runner for BrokenRunner {
     async fn stop_session(&self, sess: SessionHandle) -> CoreResult<UsageReport> {
         guard(&self.stopped).push(sess.workspace_path);
         Ok(UsageReport::new())
+    }
+}
+
+const LIMIT: &str = "The job used 200 of 200 minutes.";
+
+/// How a job of [`LimitedRunner`] ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum JobEnd {
+    Success,
+    Failure,
+    /// The turn ends at the limit.
+    Limit,
+    /// As above, and the session does not stop cleanly.
+    LimitAndStuck,
+    /// The turn gives an error at the limit.
+    LimitError,
+    /// The limit was reached before the session starts.
+    LimitAtStart,
+}
+
+/// Writes `files` in each session, and runs checks itself.
+struct LimitedRunner {
+    end: Mutex<JobEnd>,
+    files: &'static [&'static str],
+    check_fails: bool,
+    sessions: Mutex<u32>,
+    checks: Mutex<Vec<String>>,
+    done: Mutex<Vec<String>>,
+}
+
+impl LimitedRunner {
+    fn new(end: JobEnd, files: &'static [&'static str]) -> Self {
+        Self {
+            end: Mutex::new(end),
+            files,
+            check_fails: false,
+            sessions: Mutex::default(),
+            checks: Mutex::default(),
+            done: Mutex::default(),
+        }
+    }
+
+    fn end(&self) -> JobEnd {
+        *guard(&self.end)
+    }
+}
+
+#[async_trait]
+impl Runner for LimitedRunner {
+    fn name(&self) -> &'static str {
+        "limited"
+    }
+
+    fn capabilities(&self) -> &RunnerCapabilities {
+        static CAPS: std::sync::OnceLock<RunnerCapabilities> = std::sync::OnceLock::new();
+        CAPS.get_or_init(|| RunnerCapabilities::new("limited"))
+    }
+
+    async fn start_session(&self, ctx: SessionContext) -> CoreResult<SessionHandle> {
+        *guard(&self.sessions) += 1;
+        for name in self.files {
+            std::fs::write(ctx.workspace_path.join(name), "work")?;
+        }
+        if self.end() == JobEnd::LimitAtStart {
+            return Err(SymphonyError::LimitReached(LIMIT.to_owned()));
+        }
+        Ok(SessionHandle::new(
+            SessionId::new("limited-session"),
+            ctx.workspace_path,
+            "now",
+        ))
+    }
+
+    async fn run_turn(&self, _: &mut SessionHandle, _: Prompt) -> CoreResult<TurnOutcome> {
+        let status = match self.end() {
+            JobEnd::Success => TurnStatus::Succeeded,
+            JobEnd::Failure => TurnStatus::Failed,
+            JobEnd::Limit | JobEnd::LimitAndStuck => TurnStatus::LimitReached,
+            JobEnd::LimitError | JobEnd::LimitAtStart => {
+                return Err(SymphonyError::LimitReached(LIMIT.to_owned()));
+            }
+        };
+        Ok(TurnOutcome::new(status, UsageReport::new()).with_summary(LIMIT))
+    }
+
+    fn stream_events(&self, _: &SessionHandle) -> EventStream {
+        Box::pin(stream::empty::<RunnerEvent>())
+    }
+
+    async fn stop_session(&self, _: SessionHandle) -> CoreResult<UsageReport> {
+        if self.end() == JobEnd::LimitAndStuck {
+            return Err(SymphonyError::Runner("still running".to_owned()));
+        }
+        Ok(UsageReport::new())
+    }
+
+    async fn run_check(
+        &self,
+        workspace: &Path,
+        command: &[String],
+        _limit: std::time::Duration,
+    ) -> CoreResult<Option<CheckOutcome>> {
+        guard(&self.checks).push(command.join(" "));
+        if self.check_fails {
+            return Err(SymphonyError::Runner("the check failed".to_owned()));
+        }
+        let output = std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .current_dir(workspace)
+            .output()?;
+        Ok(Some(CheckOutcome {
+            exit_code: output.status.code(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        }))
+    }
+
+    async fn job_done(&self, issue: &IssueId) {
+        guard(&self.done).push(issue.to_string());
     }
 }
 
@@ -1208,6 +1327,35 @@ fn create_workspace_dir(manager: &Manager, issue_id: &str) -> Result<PathBuf, Bo
     let path = manager.issue_path(issue_id)?;
     std::fs::create_dir_all(&path)?;
     Ok(path)
+}
+
+/// Jobs start from a copy of a project with one file.
+fn project_workspaces(tmp: &TempDir) -> Result<Arc<Manager>, Box<dyn Error>> {
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project)?;
+    init_tracked_git_repo(&project)?;
+    let config =
+        WorkspaceConfig::new(tmp.path().join("workspaces")).with_project(Project::new(project, 0));
+    Ok(Arc::new(Manager::new(config)?))
+}
+
+/// Three attempts, and workspaces of blocked issues are not kept.
+fn limit_config(tmp: &TempDir) -> Result<Config, Box<dyn Error>> {
+    Ok(Config::builder(agent()?)
+        .active_states(vec![state("todo")?])
+        .terminal_states(vec![state("done")?, state("blocked")?])
+        .global_concurrency(1)
+        .retry(fast_retry(3))
+        .validation_commands(["exit 0"])
+        .proofs_dir(tmp.path().join("proofs"))
+        .build())
+}
+
+fn blocked_reason(tracker: &StubTracker) -> Result<ReleaseReason, Box<dyn Error>> {
+    let issues = guard(&tracker.issues);
+    assert_eq!(issues[0].state, state("blocked")?);
+    let reason = issues[0].extra.get("blocked_reason").ok_or("no reason")?;
+    Ok(serde_json::from_value(reason.clone())?)
 }
 
 fn orphan_config() -> Result<Config, Box<dyn Error>> {
@@ -4008,6 +4156,157 @@ async fn retry_exhaustion_moves_issue_to_blocked() -> Result<(), Box<dyn Error>>
         .and_then(|v| v.as_str())
         .ok_or("code field")?;
     assert_eq!(code, "retry_exhausted");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_at_its_limit_is_paused_without_a_retry() -> Result<(), Box<dyn Error>> {
+    const NONE: &[&str] = &[];
+    let cases = [
+        (JobEnd::Limit, NONE, "No files changed"),
+        (JobEnd::Limit, &["tracked.txt"], "1 file changed"),
+        (
+            JobEnd::Limit,
+            &["tracked.txt", "new.txt"],
+            "2 files changed",
+        ),
+        (JobEnd::LimitAndStuck, &["new.txt"], "1 file changed"),
+        (JobEnd::LimitError, &["new.txt"], "1 file changed"),
+        (JobEnd::LimitAtStart, &["new.txt"], "1 file changed"),
+    ];
+    for (end, files, changed) in cases {
+        let tmp = TempDir::new()?;
+        let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9610", "todo")?]));
+        let runner = Arc::new(LimitedRunner::new(end, files));
+        let workspace = project_workspaces(&tmp)?;
+        let orc = orc(
+            Arc::clone(&tracker),
+            Arc::clone(&runner),
+            Arc::clone(&workspace),
+            sysclock(),
+            limit_config(&tmp)?,
+        );
+
+        let resolution = orc.run_once().await?.ok_or("an issue should run")?;
+
+        assert_eq!(resolution, Resolution::Blocked, "{end:?}");
+        assert_eq!(*guard(&runner.sessions), 1, "{end:?} was tried again");
+        let reason = blocked_reason(&tracker)?;
+        assert_eq!(reason.code, ReleaseReasonCode::AwaitingApproval);
+        let doubt = if end == JobEnd::LimitAndStuck {
+            " runner error: still running."
+        } else {
+            ""
+        };
+        let text =
+            format!("Paused: The job used 200 of 200 minutes.{doubt} {changed}; the copy is kept.");
+        assert_eq!(reason.message, text, "{end:?}");
+        assert!(workspace
+            .issue_path("XSY-9610")?
+            .join("tracked.txt")
+            .exists());
+
+        // Only the list of changed files, and no validation command.
+        let checks = guard(&runner.checks).clone();
+        assert_eq!(checks.len(), 1, "{checks:?}");
+        assert!(checks[0].contains("git read-tree"), "{checks:?}");
+        assert!(guard(&runner.done).is_empty());
+
+        let run_dir = only_proof_run(&tmp.path().join("proofs"), "XSY-9610")?;
+        assert_eq!(manifest(&run_dir)?["exit_code"], 1);
+        let saved = std::fs::read_to_string(run_dir.join("stderr.log"))?;
+        assert_eq!(saved.matches("200 of 200 minutes").count(), 1, "{saved}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_paused_job_gives_no_number_that_may_be_wrong() -> Result<(), Box<dyn Error>> {
+    for (with_project, check_fails) in [(true, true), (false, false)] {
+        let tmp = TempDir::new()?;
+        let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9611", "todo")?]));
+        let runner = LimitedRunner {
+            check_fails,
+            ..LimitedRunner::new(JobEnd::Limit, &["new.txt"])
+        };
+        let workspace = if with_project {
+            project_workspaces(&tmp)?
+        } else {
+            workspace_manager(&tmp)?
+        };
+        let orc = orc(
+            Arc::clone(&tracker),
+            Arc::new(runner),
+            Arc::clone(&workspace),
+            sysclock(),
+            limit_config(&tmp)?,
+        );
+
+        let resolution = orc.run_once().await?.ok_or("an issue should run")?;
+
+        assert_eq!(resolution, Resolution::Blocked);
+        assert_eq!(
+            blocked_reason(&tracker)?.message,
+            "Paused: The job used 200 of 200 minutes. The copy is kept."
+        );
+        assert!(workspace.issue_path("XSY-9611")?.join("new.txt").exists());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_paused_job_goes_on_from_its_copy_after_a_restart() -> Result<(), Box<dyn Error>> {
+    let tmp = TempDir::new()?;
+    let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9612", "todo")?]));
+    let runner = Arc::new(LimitedRunner::new(JobEnd::Limit, &["new.txt"]));
+    let workspace = project_workspaces(&tmp)?;
+    let daemon = || -> Result<_, Box<dyn Error>> {
+        Ok(orc(
+            Arc::clone(&tracker),
+            Arc::clone(&runner),
+            Arc::clone(&workspace),
+            sysclock(),
+            limit_config(&tmp)?,
+        ))
+    };
+    daemon()?.run_once().await?.ok_or("an issue should run")?;
+    let earlier = workspace.issue_path("XSY-9612")?.join("earlier.txt");
+    std::fs::write(&earlier, "from before the restart")?;
+
+    let restarted = daemon()?;
+    let summary = restarted.sweep_orphans().await?;
+    assert_eq!(summary.preserved_count(), 1);
+    assert_eq!(summary.quarantined_count(), 0);
+    assert!(earlier.exists());
+
+    *guard(&runner.end) = JobEnd::Success;
+    set_state(&mut guard(&tracker.issues)[0], "todo")?;
+    let resolution = restarted.run_once().await?.ok_or("an issue should run")?;
+    assert_eq!(resolution, Resolution::Completed);
+    assert_eq!(
+        guard(&tracker.handoffs)[0].files_changed,
+        ["earlier.txt", "new.txt"]
+    );
+    assert_eq!(*guard(&runner.done), ["XSY-9612"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_work_that_was_handed_over_is_done() -> Result<(), Box<dyn Error>> {
+    for (end, done) in [(JobEnd::Success, 1), (JobEnd::Failure, 0)] {
+        let tmp = TempDir::new()?;
+        let tracker = Arc::new(StubTracker::with(vec![make_issue("XSY-9613", "todo")?]));
+        let runner = Arc::new(LimitedRunner::new(end, &[]));
+        let orc = orc(
+            tracker,
+            Arc::clone(&runner),
+            project_workspaces(&tmp)?,
+            sysclock(),
+            limit_config(&tmp)?,
+        );
+        orc.run_once().await?.ok_or("an issue should run")?;
+        assert_eq!(guard(&runner.done).len(), done, "{end:?}");
+    }
     Ok(())
 }
 

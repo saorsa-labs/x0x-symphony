@@ -77,9 +77,64 @@ pub struct ModelSpec {
     pub url: String,
     /// Model name to ask for.
     pub id: String,
+    /// Other models that the agent may ask the same server for. Requests for
+    /// any model but these and `id` are refused.
+    #[serde(default)]
+    pub also: BTreeSet<String>,
     /// Sign-in added by the gateway, outside the sandbox.
     #[serde(default)]
     pub sign_in: SignIn,
+}
+
+/// What one job may use, over all its attempts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct JobLimits {
+    /// Time that the agent may run.
+    pub minutes: u32,
+    /// Requests to the model, failed ones too.
+    pub model_calls: u32,
+    /// Tokens, as the model server states them. The last answer may go over it.
+    pub tokens: Option<u64>,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            minutes: 60,
+            model_calls: 150,
+            tokens: None,
+        }
+    }
+}
+
+impl JobLimits {
+    fn narrow(&mut self, wish: &WorkflowJob) -> Result<()> {
+        if let Some(wish) = wish.minutes {
+            self.minutes = within("minutes", wish, self.minutes)?;
+        }
+        if let Some(wish) = wish.model_calls {
+            self.model_calls = within("model_calls", wish, self.model_calls)?;
+        }
+        if let Some(wish) = wish.tokens {
+            self.tokens = Some(within("tokens", wish, self.tokens.unwrap_or(u64::MAX))?);
+        }
+        Ok(())
+    }
+}
+
+/// A limit that a workflow wishes for, if the owner's allows it.
+fn within<T>(key: &str, wish: T, limit: T) -> Result<T>
+where
+    T: Copy + PartialOrd + From<u8> + std::fmt::Display,
+{
+    if wish >= T::from(1) && wish <= limit {
+        return Ok(wish);
+    }
+    Err(Error::config(
+        format!("runner.job.{key}"),
+        format!("must be between 1 and the owner's limit, {limit}"),
+    ))
 }
 
 /// One agent.
@@ -129,6 +184,9 @@ pub struct AgentSpec {
     /// Longest time for one turn.
     #[serde(default = "default_turn_timeout_ms")]
     pub turn_timeout_ms: u64,
+    /// What one job may use.
+    #[serde(default)]
+    pub job: JobLimits,
 }
 
 const fn default_turn_timeout_ms() -> u64 {
@@ -270,6 +328,7 @@ impl AgentsConfig {
             }
             agent.permissions = kinds;
         }
+        agent.job.narrow(&wish.job)?;
         Ok((wish.agent, agent))
     }
 }
@@ -284,6 +343,16 @@ struct WorkflowAgent {
     turn_timeout_ms: Option<u64>,
     #[serde(default)]
     permissions: Option<BTreeSet<String>>,
+    #[serde(default)]
+    job: WorkflowJob,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct WorkflowJob {
+    minutes: Option<u32>,
+    model_calls: Option<u32>,
+    tokens: Option<u64>,
 }
 
 impl WorkflowAgent {
@@ -323,6 +392,9 @@ impl AgentSpec {
         }
         if self.turn_timeout_ms == 0 {
             return bad("turn_timeout_ms", "must be more than 0");
+        }
+        if self.job.minutes == 0 || self.job.model_calls == 0 || self.job.tokens == Some(0) {
+            return bad("job", "every limit must be more than 0");
         }
         for path in self.home_files.keys() {
             let plain = path
@@ -589,7 +661,24 @@ mod tests {
             ),
             ("grok", 5, 1)
         );
+        assert_eq!(agent.job, JobLimits::default());
+        let job = json!({"minutes": 5, "tokens": 9});
+        let (_, agent) = config
+            .for_workflow(&json!({"kind": "agent", "agent": "grok", "job": job}))
+            .expect("tighter job");
+        let tighter = JobLimits {
+            minutes: 5,
+            tokens: Some(9),
+            ..JobLimits::default()
+        };
+        assert_eq!(agent.job, tighter);
         for (key, value) in [
+            ("job", json!({"minutes": 61})),
+            ("job", json!({"minutes": 0})),
+            ("job", json!({"model_calls": 151})),
+            ("job", json!({"model_calls": 0})),
+            ("job", json!({"tokens": 0})),
+            ("job", json!({"hours": 1})),
             ("command", json!("/bin/sh")),
             ("args", json!([])),
             ("hosts", json!(["example.com"])),
@@ -615,8 +704,25 @@ mod tests {
     }
 
     #[test]
+    fn the_owners_token_limit_holds_for_every_workflow() {
+        let config = AgentsConfig::from_owner_yaml("agents: {grok: {job: {tokens: 100}}}")
+            .expect("owner's limit");
+        let limits = |tokens: u64| {
+            let runner = json!({"kind": "agent", "agent": "grok", "job": {"tokens": tokens}});
+            config.for_workflow(&runner).map(|(_, agent)| agent.job)
+        };
+        assert_eq!(limits(100).expect("the same").tokens, Some(100));
+        assert_eq!(limits(100).expect("the same").minutes, 60);
+        assert!(limits(101).is_err());
+    }
+
+    #[test]
     fn unsafe_owner_settings_are_refused() {
         for bad in [
+            "job: {minutes: 0}",
+            "job: {model_calls: 0}",
+            "job: {tokens: 0}",
+            "job: {dollars: 1}",
             "home_files: {../x: y}",
             "model: {url: 'https://x.example/v1', id: m, sign_in: {from: json_file, path: k, field: f}}",
             "model: {url: 'https://x.example/v1', id: m, sign_in: {from: json_file, path: /a/../k, field: f}}",

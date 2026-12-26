@@ -23,8 +23,8 @@ runner:
   agent: grok
 ```
 
-A workflow may also set `turn_timeout_ms` and `permissions`, but only to tighten
-them. Everything else belongs to the owner of the machine, because a workflow
+A workflow may also set `turn_timeout_ms`, `permissions` and `job`, but only to
+tighten them. Everything else belongs to the owner of the machine, because a workflow
 can arrive with somebody else's repository.
 
 Workflow hooks run outside the sandbox, in a folder the agent has changed. A
@@ -53,11 +53,54 @@ A new agent needs a program and a protocol:
 | `protocol` | `acp`: Agent Client Protocol, one long session. `lines`: one command per turn, prompt on standard input |
 | `output` | For `lines`: plain text, or which JSON lines carry text, tool use and errors |
 | `args`, `env`, `home_files` | May contain `{gateway_url}`, `{gateway_token}`, `{model_url}`, `{model_id}`, `{home}`, `{workspace}` |
-| `model` | `url`, `id` and `sign_in` (`none` or `json_file`). A new `url` never keeps the old address's `sign_in` |
+| `model` | `url`, `id` and `sign_in` (`none` or `json_file`). A new `url` never keeps the old address's `sign_in`. `also`: other models of the same server that the agent may ask for |
+| `job` | What one job may use, see below |
 | `allow`, `forward_headers` | Requests and extra headers that the gateway passes on |
 | `hosts` | Other hosts the agent may reach, by name |
 | `read_only` | Extra folders it may read |
 | `permissions` | Kinds of permission request answered with yes. Empty unless set |
+
+## What one job may use
+
+```yaml
+agents:
+  pi:
+    job:
+      minutes: 60        # time that the agent may run
+      model_calls: 150   # requests to the model, failed and refused ones too
+      tokens: 2000000    # no limit unless set
+```
+
+The first two are the defaults. They hold for the whole job: retries and restarts
+of the daemon go on counting where the last attempt stopped. The count is kept in
+`jobs/` in the data folder, where the agent cannot reach it. It starts from
+nothing once the agent's work has been handed over.
+
+At a limit the agent is stopped and the job is paused, not failed: nothing is
+tried again, and the copy with the work so far is kept. The issue is `blocked` and
+waits for you. To let it use as much again and go on from that copy:
+
+```text
+x0x-symphony resume ISSUE
+```
+
+`x0x-symphony tasks --id ISSUE` says why it waits.
+
+If the issue came from somebody else, approve it again with
+`x0x-symphony approvals approve`.
+
+- **Tokens** are counted by the gateway from what the model server says. The size
+  of an answer is known only at its end, so the last one can go over the limit.
+  With this limit the agent gets one answer at a time, and the job pauses if an
+  answer ends without a number. That also happens when the agent hangs up, or
+  the daemon stops, in the middle of an answer.
+- **Money** is not counted. Prices differ by provider and change.
+- **Other machines** count for themselves. In a shared project another worker may
+  take a resumed job. It has its own allowance, and not this copy.
+- **Many jobs** each have their own allowance. There is no limit per day yet.
+- `minutes` holds for every agent. The other two need `model`: what an agent does
+  through `hosts` is not counted, so do not list a model's address there.
+- Each attempt's proof folder has the terms and what was used in `activity.jsonl`.
 
 ## What holds the agent
 
@@ -74,6 +117,8 @@ A new agent needs a program and a protocol:
   replaces it with the real sign-in, which it reads for each request. If the
   model refuses the sign-in, the session ends and says so. The gateway never
   renews one.
+- **Models.** A request has to name `model.id` or a model in `model.also`. Others
+  are refused and recorded.
 - **Missing model.** If the model server answers "not found", the gateway asks it
   which models it has. If the turn then fails, the result names the missing model
   and those on offer or, when there is no list, says what to check.

@@ -33,6 +33,7 @@ use x0x_symphony_core::{
     IssueSource, ReleaseReason, ReleaseReasonCode, SignatureEnvelope, SignatureProvenance, Tracker,
     VerificationNotice, WorkerCard, APPROVAL_CONTEXT, SIGN_ALGORITHM,
 };
+use x0x_symphony_runner_agent::Renewal;
 use x0x_symphony_signing::SigningClient;
 use x0x_symphony_tracker_x0x_crdt::WorkerViewProvider;
 
@@ -57,6 +58,8 @@ pub struct AppState {
     signing_client: Option<Arc<dyn SigningClient>>,
     worker_discovery: Option<Arc<dyn WorkerViewProvider>>,
     approval_ttl: Duration,
+    /// Where it is counted what each job uses.
+    data_dir: Option<PathBuf>,
     events_tx: broadcast::Sender<EventNotice>,
 }
 
@@ -148,6 +151,13 @@ pub struct RouteInfo {
 pub struct Routes {
     /// Available routes in deterministic order.
     pub routes: Vec<RouteInfo>,
+}
+
+/// Response for a paused job that may go on.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResumeResponse {
+    /// Issue id.
+    pub id: String,
 }
 
 /// Proof listing returned by `/symphony/proofs`.
@@ -343,6 +353,7 @@ impl AppState {
             signing_client: None,
             worker_discovery: None,
             approval_ttl: DEFAULT_APPROVAL_TTL,
+            data_dir: None,
             events_tx,
         }
     }
@@ -376,6 +387,55 @@ impl AppState {
     pub fn with_approval_ttl(mut self, ttl: Duration) -> Self {
         self.approval_ttl = ttl;
         self
+    }
+
+    /// Return a copy that can let paused jobs go on, given the folder in which
+    /// the runner counts what they use.
+    #[must_use]
+    pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        self.data_dir = Some(data_dir);
+        self
+    }
+
+    /// A fresh allowance for a job, if one has been counted on this machine.
+    fn renew_allowance(&self, issue: &IssueId) -> Result<Option<Renewal>, Error> {
+        let Some(data_dir) = &self.data_dir else {
+            return Ok(None);
+        };
+        Renewal::grant(data_dir, issue).map_err(|source| Error::Io {
+            path: data_dir.clone(),
+            source,
+        })
+    }
+
+    /// Requeue a job that waits for its owner. The allowance comes first, or a
+    /// worker could take the job before it may go on.
+    async fn requeue(
+        &self,
+        issue: &IssueId,
+        why: &str,
+        renewal: Option<Renewal>,
+    ) -> Result<(), x0x_symphony_core::SymphonyError> {
+        let reason = ReleaseReason::new(ReleaseReasonCode::Other, why);
+        let requeued = self.tracker.requeue_blocked(issue, reason).await;
+        // An error can also mean that only the reply was lost, or that somebody
+        // else requeued it first.
+        let goes_on = requeued.is_ok() || !self.still_waits(issue).await;
+        if let Some(renewal) = renewal {
+            renewal.settle(goes_on)?;
+        }
+        if goes_on {
+            Ok(())
+        } else {
+            requeued
+        }
+    }
+
+    async fn still_waits(&self, issue: &IssueId) -> bool {
+        let found = self.tracker.fetch_by_ids(std::slice::from_ref(issue)).await;
+        found.map_or(true, |issues| {
+            issues.first().is_none_or(is_blocked_awaiting_approval)
+        })
     }
 
     fn proofs_root(&self) -> PathBuf {
@@ -430,6 +490,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/symphony/tasks", get(tasks))
         .route("/symphony/tasks/{id}", get(task_detail))
+        .route("/symphony/tasks/{id}/resume", post(resume_task))
         .route("/symphony/status", get(status))
         .route("/symphony/workers", get(workers))
         .route("/symphony/events", get(events))
@@ -631,6 +692,35 @@ async fn claim_issue(
     }))
 }
 
+/// Let a job that stopped at its limit use as much again, and go on.
+async fn resume_task(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<ResumeResponse>, Error> {
+    let issue_id =
+        IssueId::new(id.clone()).map_err(|error| Error::BadRequest(error.to_string()))?;
+    let issues = state
+        .tracker
+        .fetch_by_ids(std::slice::from_ref(&issue_id))
+        .await
+        .map_err(|error| Error::Tracker(error.to_string()))?;
+    let issue = issues.first().ok_or_else(|| Error::NotFound(id.clone()))?;
+    if !is_blocked_awaiting_approval(issue) {
+        return Err(Error::Conflict(format!("{id} is not paused")));
+    }
+    let Some(renewal) = state.renew_allowance(&issue_id)? else {
+        return Err(Error::Conflict(format!(
+            "{id} has not used anything on this machine, so there is no limit to renew"
+        )));
+    };
+    state
+        .requeue(&issue_id, "the owner lets it go on", Some(renewal))
+        .await
+        .map_err(|error| Error::Tracker(error.to_string()))?;
+    state.notify_task_changed(issue_id.as_str());
+    Ok(Json(ResumeResponse { id }))
+}
+
 async fn handoff_issue(
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
@@ -788,31 +878,12 @@ async fn submit_approval(
     // event above is already durable, so a requeue failure is retryable by
     // re-approving (duplicate approve events are harmless).
     if request.verdict == ApprovalVerdict::Approve && is_blocked_awaiting_approval(&issue) {
-        let requeue_result = state
-            .tracker
-            .requeue_blocked(
-                &issue_id,
-                ReleaseReason::new(
-                    ReleaseReasonCode::Other,
-                    "approval granted; requeued for dispatch",
-                ),
-            )
-            .await;
-        if let Err(error) = requeue_result {
-            // Concurrent approves race on the requeue: exactly one converts
-            // the blocked claim. If another call (or a crash-recovery retry)
-            // already returned the issue to `todo`, this approval is still
-            // fully recorded — treat the request as successful.
-            let refetched = state
-                .tracker
-                .fetch_by_ids(std::slice::from_ref(&issue_id))
-                .await
-                .map_err(|fetch_error| Error::Tracker(fetch_error.to_string()))?;
-            let still_parked = refetched.first().is_none_or(is_blocked_awaiting_approval);
-            if still_parked {
-                return Err(Error::Tracker(error.to_string()));
-            }
-        }
+        let renewal = state.renew_allowance(&issue_id)?;
+        let why = "approval granted; requeued for dispatch";
+        state
+            .requeue(&issue_id, why, renewal)
+            .await
+            .map_err(|error| Error::Tracker(error.to_string()))?;
     }
     state.notify_approval(&signed);
     state.notify_task_changed(issue_id.as_str());
@@ -1228,6 +1299,7 @@ fn route_infos() -> Vec<RouteInfo> {
         ("POST", "/symphony/claim/{id}"),
         ("POST", "/symphony/handoff/{id}"),
         ("POST", "/symphony/issues"),
+        ("POST", "/symphony/tasks/{id}/resume"),
     ]
     .into_iter()
     .map(|(method, path)| RouteInfo {
