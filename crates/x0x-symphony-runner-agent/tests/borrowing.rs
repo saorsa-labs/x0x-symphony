@@ -263,7 +263,7 @@ where
     F: Fn(String, Value) -> Fut + Clone + Send + 'static,
     Fut: std::future::Future<Output = (u16, common::Body)> + Send + 'static,
 {
-    let listener = (28_000..29_000)
+    let listener = (28_001..29_000)
         .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
         .expect("a free port");
     let port = listener.local_addr().expect("address").port();

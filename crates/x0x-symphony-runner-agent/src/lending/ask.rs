@@ -194,7 +194,7 @@ pub(super) fn rebuild(body: &[u8], name: &str, model: &str) -> Result<Asked, Ref
     match asked_of_provider(Api::Openai, body) {
         Ok(None) => {}
         Ok(Some(what)) => {
-            let message = format!("a lent model only thinks, so it does not do this: {what}");
+            let message = format!("a model over x0x only thinks, so it does not do this: {what}");
             return Err((StatusCode::FORBIDDEN, message));
         }
         Err(()) => return Err(bad("the request is not one JSON object")),
