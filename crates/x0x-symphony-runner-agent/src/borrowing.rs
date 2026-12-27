@@ -6,7 +6,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::Ipv4Addr,
+    future::Future,
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
@@ -21,15 +22,18 @@ use crate::{
     acp::short,
     config::ModelSpec,
     credential::{Secret, SignIn},
+    files::{load, save},
     gateway::said,
-    lending::{client, hold_folder, now, Day, DayLimits, ENDED, PORTS, USED_UP},
-    terms::{load, save, Meter},
-    x0xd::{ports, Contact, Received, X0xd},
+    lending::{client, hold_folder, now, Day, DayLimits, ENDED, PORTS, RESTS, USED_UP},
+    reach::Reach,
+    terms::Meter,
+    x0xd::{contact, ports, Contact, LetIn, Received, X0xd},
     Error, Result,
 };
 
 const BORROWED: &str = "borrowed.json";
 const WAYS: &str = "forwards.json";
+const LET_IN: &str = "let-in.json";
 /// How long the lender has to state the terms, x0x's way to them included.
 const TERMS_LIMIT: Duration = Duration::from_secs(20);
 /// A new way through x0x may need a moment.
@@ -85,6 +89,8 @@ pub struct NewBorrow {
 pub struct BorrowedView {
     /// Its name on this machine.
     pub name: String,
+    /// The offer that it came from.
+    pub offer: String,
     /// The model.
     pub model: String,
     /// The x0x agent that lends.
@@ -140,6 +146,9 @@ struct User {
 struct State {
     borrowed: BTreeMap<String, Borrowed>,
     ways: Vec<Way>,
+    /// What x0xd was told of each lender, and has to forget with their last
+    /// loan. It is written down first.
+    let_in: BTreeMap<String, LetIn>,
     users: Vec<User>,
 }
 
@@ -148,6 +157,8 @@ struct Inner {
     x0xd: X0xd,
     client: reqwest::Client,
     state: Mutex<State>,
+    /// Held while x0xd is told whom to connect us with.
+    changing: tokio::sync::Mutex<()>,
     /// Held as long as we run.
     _only_one: std::fs::File,
 }
@@ -168,6 +179,9 @@ struct Answer {
     limits: DayLimits,
     #[serde(default)]
     today: Day,
+    /// Why nothing is answered for now.
+    #[serde(default)]
+    rest: Option<String>,
 }
 
 /// An open way to a lender. It closes when this is dropped.
@@ -200,6 +214,7 @@ impl Borrowing {
         let state = State {
             borrowed: load(&folder.join(BORROWED))?,
             ways: load(&folder.join(WAYS))?,
+            let_in: load(&folder.join(LET_IN))?,
             users: Vec::new(),
         };
         Ok(Self(Arc::new(Inner {
@@ -207,6 +222,7 @@ impl Borrowing {
             x0xd: X0xd::new(x0xd_url, x0xd_token)?,
             client: client()?,
             state: Mutex::new(state),
+            changing: tokio::sync::Mutex::default(),
             _only_one: only_one,
         })))
     }
@@ -243,6 +259,10 @@ impl Borrowing {
     ///
     /// Returns an error when x0xd does not answer.
     pub async fn list(&self) -> Result<Borrowings> {
+        {
+            let _changing = self.0.changing.lock().await;
+            self.settle().await;
+        }
         let borrowed = self.0.state().borrowed.clone();
         let connect = async { Ok(self.0.x0xd.check_connect().await.err()) };
         let (received, contacts, problem) =
@@ -254,7 +274,7 @@ impl Borrowing {
             .collect();
         let view = |(name, loan): (&String, &Borrowed)| {
             let problem = if received.iter().any(|grant| grant.id == loan.grant) {
-                (!is_trusted(&contacts, &loan.lender)).then(|| not_trusted(&loan.lender))
+                (!is_trusted(&contacts, &loan.lender)).then(|| self.not_trusted(&loan.lender))
             } else {
                 Some("it has ended, or its lender took it back".to_owned())
             };
@@ -340,6 +360,157 @@ impl Borrowing {
         Ok(())
     }
 
+    /// Ask for the terms of an offer, also of a lender that x0x does not connect
+    /// us with yet. It does so for this one question only.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Self::terms`], and when x0x refuses the lender.
+    pub async fn look(&self, id: &str) -> Result<OfferTerms> {
+        self.connected(id, self.terms(id)).await
+    }
+
+    /// Take an offer, and have x0x connect us with its lender for as long as we
+    /// have it.
+    ///
+    /// # Errors
+    ///
+    /// Like [`Self::borrow`], and when x0x refuses the lender.
+    pub async fn take(&self, wish: NewBorrow) -> Result<BorrowedView> {
+        let offer = wish.offer.clone();
+        self.connected(&offer, self.borrow(wish)).await
+    }
+
+    /// Give a borrowed model back, close the way to it, and have x0x forget what
+    /// [`Self::take`] told it. If x0xd does not answer now, that happens the next
+    /// time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when nothing borrowed has this name, or when the file
+    /// cannot be written.
+    pub async fn leave(&self, name: &str) -> Result<()> {
+        let _changing = self.0.changing.lock().await;
+        let loan = self.0.state().borrowed.get(name).cloned();
+        self.give_back(name)?;
+        if let Some(loan) = loan {
+            // It leads nowhere without the key, and x0xd forgets it when it stops.
+            if let Err(error) = self.close_open(&loan).await {
+                tracing::warn!(%error, "a way to a lender may still be open");
+            }
+        }
+        self.settle().await;
+        Ok(())
+    }
+
+    async fn close_open(&self, loan: &Borrowed) -> Result<()> {
+        for way in self.0.x0xd.forwards_to(&loan.lender, loan.port).await? {
+            self.0.x0xd.remove_forward(&way).await?;
+        }
+        Ok(())
+    }
+
+    /// Do `what` while x0x connects us with the lender of an offer. It goes on
+    /// doing so only if something is borrowed from them then.
+    async fn connected<T>(&self, id: &str, what: impl Future<Output = Result<T>>) -> Result<T> {
+        let _changing = self.0.changing.lock().await;
+        self.settle().await;
+        let received = self.0.x0xd.received().await?;
+        let (_, (lender, _)) = find_offer(&received, id)?;
+        let done = match self.let_in(lender).await {
+            Ok(()) => what.await,
+            Err(error) => Err(error),
+        };
+        self.settle().await;
+        done
+    }
+
+    async fn let_in(&self, lender: &str) -> Result<()> {
+        let Some(mut change) = self.0.x0xd.way_in(lender).await? else {
+            return Ok(());
+        };
+        {
+            let mut state = self.0.state();
+            let mut next = state.let_in.clone();
+            if let Some(first) = next.get(lender) {
+                change = change.since(first);
+            }
+            next.insert(lender.to_owned(), change.clone());
+            save(&self.0.folder.join(LET_IN), &next)?;
+            state.let_in = next;
+        }
+        self.0.x0xd.let_in(lender, &change).await
+    }
+
+    /// Have x0xd forget the lenders of whom we have nothing any more. Whatever
+    /// fails is tried again the next time.
+    async fn settle(&self) {
+        let over: Vec<(String, LetIn)> = {
+            let state = self.0.state();
+            let needed = |lender: &str| {
+                let mut loans = state.borrowed.values();
+                loans.any(|loan| loan.lender == lender && loan.ends > now())
+            };
+            let noted = state.let_in.iter().filter(|(lender, _)| !needed(lender));
+            noted.map(|(a, b)| (a.clone(), b.clone())).collect()
+        };
+        for (lender, change) in over {
+            let told = self.0.x0xd.let_out(&lender, &change).await;
+            let noted = told.and_then(|()| {
+                let mut state = self.0.state();
+                state.let_in.remove(&lender);
+                save(&self.0.folder.join(LET_IN), &state.let_in)
+            });
+            if let Err(error) = noted {
+                tracing::warn!(%error, "x0x still expects a lender of whom nothing is borrowed");
+            }
+        }
+    }
+
+    /// A way to a borrowed model that stays open for the next one who asks, until
+    /// it is given back or x0xd restarts. Its port wants the key of the loan.
+    ///
+    /// # Errors
+    ///
+    /// Says why it cannot be used now.
+    pub async fn reach(&self, name: &str) -> Result<Reach> {
+        let loan = self.0.state().borrowed.get(name).cloned();
+        let loan = loan.ok_or_else(|| Error::UnknownLoan(short(name)))?;
+        let (received, contacts, ()) = tokio::try_join!(
+            self.0.x0xd.received(),
+            self.0.x0xd.contacts(),
+            self.0.x0xd.check_connect()
+        )?;
+        let lent = |grant: &Received| grant.id == loan.grant && grant.ends > now();
+        if !received.iter().any(lent) {
+            return Err(Error::X0x(format!(
+                "the loan of {} has ended, or its lender took it back",
+                loan.model
+            )));
+        }
+        if !is_trusted(&contacts, &loan.lender) {
+            return Err(Error::X0x(self.not_trusted(&loan.lender)));
+        }
+        // Before x0xd is asked, or one that closes meanwhile would be taken for a
+        // lasting one.
+        let closing = self.0.state().ways.clone();
+        let open = self.0.x0xd.forwards_to(&loan.lender, loan.port).await?;
+        let mine = |way: &&String| {
+            // The key of the loan goes there.
+            let here = way.parse::<SocketAddr>();
+            here.is_ok_and(|here| here.ip().is_loopback())
+                && !closing.iter().any(|other| other.local == **way)
+        };
+        let local = if let Some(way) = open.iter().find(mine) {
+            way.clone()
+        } else {
+            let way = format!("{}:{}", Ipv4Addr::LOCALHOST, free_port().await?);
+            self.0.x0xd.forward(&way, &loan.lender, loan.port).await?;
+            way
+        };
+        Ok(Reach::new(&local, loan.model, Secret::new(loan.grant)))
+    }
+
     /// Open the way to a borrowed model for one job, whose `meter` stops it if
     /// the loan is given back.
     ///
@@ -416,18 +587,9 @@ impl Borrowing {
             self.0.x0xd.contacts(),
             self.0.x0xd.check_connect(),
         )?;
-        let found = received
-            .iter()
-            .filter(|grant| offer_id(&grant.id) == id)
-            .find_map(|grant| Some((grant, loan_in(grant)?)));
-        let Some((grant, (lender, port))) = found else {
-            return Err(Error::config(
-                short(id),
-                "is not on offer. `x0x-symphony borrow` shows what is",
-            ));
-        };
+        let (grant, (lender, port)) = find_offer(&received, id)?;
         if !is_trusted(&contacts, lender) {
-            return Err(Error::X0x(not_trusted(lender)));
+            return Err(Error::X0x(self.not_trusted(lender)));
         }
         let way = OpenWay::open(&self.0, lender, port).await?;
         let answer = way.ask(&grant.id).await.map_err(|silence| {
@@ -452,6 +614,21 @@ impl Borrowing {
         Ok((terms, loan))
     }
 
+    /// Why x0x does not connect us with a lender, and what to do about it.
+    fn not_trusted(&self, lender: &str) -> String {
+        if self.0.state().let_in.contains_key(lender) {
+            return "x0x does not connect you with this lender any more. Give the model back, and \
+                    take it again"
+                .to_owned();
+        }
+        format!(
+            "x0x connects you only with agents that you trust, and you do not trust this lender \
+             yet. If you know that this agent is your friend's, run `x0x trust set {lender} \
+             trusted`. x0x then trusts them in other ways too: for example, their messages may \
+             wake agents that you enrolled in x0x"
+        )
+    }
+
     /// The file with the keys of the loans.
     pub(crate) fn file(&self) -> PathBuf {
         self.0.folder.join(BORROWED)
@@ -467,6 +644,7 @@ impl Borrowed {
     ) -> BorrowedView {
         BorrowedView {
             name: name.to_owned(),
+            offer: offer_id(&self.grant),
             model: self.model.clone(),
             lender: self.lender.clone(),
             lender_name,
@@ -656,6 +834,9 @@ impl Route {
             }
             Ok(answer) if answer.ends <= now() => ENDED.to_owned(),
             Ok(answer) if !answer.limits.allow(&answer.today) => used_up_text(),
+            Ok(Answer {
+                rest: Some(why), ..
+            }) if RESTS.contains(&why.as_str()) => why,
             Ok(_) => return None,
         };
         Some(format!("the borrowed model {model}: {why}"))
@@ -674,6 +855,7 @@ pub(crate) fn over(status: StatusCode, text: &str) -> Option<String> {
             Some(ENDED.to_owned())
         }
         (StatusCode::TOO_MANY_REQUESTS, Some(USED_UP)) => Some(used_up_text()),
+        (StatusCode::TOO_MANY_REQUESTS, Some(why)) if RESTS.contains(&why) => Some(why.to_owned()),
         _ => None,
     }
 }
@@ -686,13 +868,13 @@ fn strange() -> String {
     "the lender's answer is not one that this version understands".to_owned()
 }
 
-fn not_trusted(lender: &str) -> String {
-    format!(
-        "x0x connects you only with agents that you trust, and you do not trust this lender yet. \
-         If you know that this agent is your friend's, run `x0x trust set {lender} trusted`. x0x \
-         then trusts them in other ways too: for example, their messages may wake agents that \
-         you enrolled in x0x"
-    )
+/// The offer with this short id, its lender and their port.
+fn find_offer<'a>(received: &'a [Received], id: &str) -> Result<(&'a Received, (&'a str, u16))> {
+    received
+        .iter()
+        .filter(|grant| offer_id(&grant.id) == id)
+        .find_map(|grant| Some((grant, loan_in(grant)?)))
+        .ok_or_else(|| Error::config(short(id), "is not on offer"))
 }
 
 /// The lender and the port, if this is a grant that `lend` makes: one agent,
@@ -721,17 +903,11 @@ fn offer(grant: &Received, lender: &str, contacts: &[Contact]) -> Offer {
 }
 
 /// Says which grant is meant without giving its id away.
-fn offer_id(grant: &str) -> String {
+pub(crate) fn offer_id(grant: &str) -> String {
     sha256_hex(format!("offer {grant}").as_bytes())
         .chars()
         .take(8)
         .collect()
-}
-
-fn contact<'a>(contacts: &'a [Contact], agent: &str) -> Option<&'a Contact> {
-    contacts
-        .iter()
-        .find(|contact| contact.agent.eq_ignore_ascii_case(agent))
 }
 
 fn name_of(contacts: &[Contact], agent: &str) -> Option<String> {

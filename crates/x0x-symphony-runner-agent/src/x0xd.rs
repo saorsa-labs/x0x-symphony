@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{Error, Result};
@@ -42,7 +43,50 @@ pub(crate) struct Received {
 pub(crate) struct Contact {
     pub(crate) agent: String,
     pub(crate) name: Option<String>,
+    /// Whether x0x connects us with them.
     pub(crate) trusted: bool,
+    /// How far the owner trusts them.
+    pub(crate) level: String,
+    /// They were blocked, or are not where their owner or ours said they are.
+    pub(crate) refused: bool,
+    /// x0x cannot say now.
+    unsure: bool,
+}
+
+/// The contact with this agent id.
+pub(crate) fn contact<'a>(contacts: &'a [Contact], agent: &str) -> Option<&'a Contact> {
+    contacts
+        .iter()
+        .find(|contact| contact.agent.eq_ignore_ascii_case(agent))
+}
+
+/// What has to change in x0xd so that it connects us with an agent: it knows
+/// them, and expects them on this one machine. That is less than trust, which
+/// would also let them start the owner's agents.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LetIn {
+    machine: String,
+    /// Whether the owner expects them there already.
+    expected: bool,
+    /// How far they were trusted before, if they were a contact.
+    before: Option<String>,
+}
+
+impl LetIn {
+    /// The same, for somebody of whom we know how it was at first.
+    pub(crate) fn since(self, first: &Self) -> Self {
+        Self {
+            expected: self.machine == first.machine && first.expected,
+            before: first.before.clone(),
+            ..self
+        }
+    }
+
+    /// Only these are raised. Nobody is lowered.
+    fn raises(&self) -> bool {
+        matches!(self.before.as_deref(), None | Some("" | "unknown"))
+    }
 }
 
 /// A line of the list of who may connect to what.
@@ -166,13 +210,110 @@ impl X0xd {
     pub(crate) async fn contacts(&self) -> Result<Vec<Contact>> {
         let contacts = self.get("/contacts").await?;
         all(&contacts, "contacts", |contact| {
+            let level = text(contact, "trust_level").unwrap_or_default();
+            // An older x0xd does not say what comes of all it knows.
+            let standing = text(contact, "dm_standing").unwrap_or_else(|| level.clone());
             Some(Contact {
                 agent: text(contact, "agent_id")?,
                 name: text(contact, "label").filter(|name| !name.trim().is_empty()),
-                trusted: text(contact, "trust_level")
-                    .is_some_and(|level| level.eq_ignore_ascii_case("trusted")),
+                trusted: ["trusted", "same_owner"]
+                    .iter()
+                    .any(|fine| standing.eq_ignore_ascii_case(fine)),
+                refused: ["blocked", "revoked", "machine_mismatch"]
+                    .iter()
+                    .any(|bad| standing.eq_ignore_ascii_case(bad)),
+                unsure: standing.eq_ignore_ascii_case("evidence_busy"),
+                level: level.to_ascii_lowercase(),
             })
         })
+    }
+
+    /// What has to change before x0xd connects us with an agent, if anything.
+    pub(crate) async fn way_in(&self, agent: &str) -> Result<Option<LetIn>> {
+        let contacts = self.contacts().await?;
+        let contact = contact(&contacts, agent);
+        if contact.is_some_and(|contact| contact.trusted) {
+            return Ok(None);
+        }
+        let refused = || {
+            Error::X0x(
+                "x0x refuses this lender: they are blocked, or on another machine than the one \
+                 you expect them on"
+                    .to_owned(),
+            )
+        };
+        if contact.is_some_and(|contact| contact.refused) {
+            return Err(refused());
+        }
+        if contact.is_some_and(|contact| contact.unsure) {
+            return Err(Error::X0x("x0x is busy. Try again in a moment".to_owned()));
+        }
+        let path = format!("{}/agents/discovered/{agent}", self.url);
+        let (status, found) = self.ask(self.client.get(path)).await?;
+        let machine = found.get("agent").and_then(|it| text(it, "machine_id"));
+        let Some(machine) = machine.filter(|id| status.is_success() && is_agent_id(id)) else {
+            return Err(Error::X0x(
+                "x0x has not heard of the lender's machine yet. It may be off".to_owned(),
+            ));
+        };
+        let mut expected = false;
+        if contact.is_some() {
+            let machines = self.get(&format!("/contacts/{agent}/machines")).await?;
+            let pinned = all(&machines, "machines", |it| {
+                let pinned = it.get("pinned").and_then(Value::as_bool)?;
+                Some((text(it, "machine_id")?, pinned))
+            })?;
+            let mut pinned = pinned.into_iter().filter(|(_, pinned)| *pinned).peekable();
+            let any = pinned.peek().is_some();
+            expected = pinned.any(|(id, _)| id.eq_ignore_ascii_case(&machine));
+            if any && !expected {
+                return Err(refused());
+            }
+        }
+        Ok(Some(LetIn {
+            machine,
+            expected,
+            before: contact.map(|contact| contact.level.clone()),
+        }))
+    }
+
+    /// Make that change. If it fails, a part of it may be made.
+    pub(crate) async fn let_in(&self, agent: &str, change: &LetIn) -> Result<()> {
+        if change.raises() {
+            self.set_level(agent, "known").await?;
+        }
+        let machines = format!("{}/contacts/{agent}/machines", self.url);
+        let wish = json!({"machine_id": change.machine, "pinned": true});
+        self.call(self.client.post(&machines).json(&wish)).await?;
+        let pin = format!("{machines}/{}/pin", change.machine);
+        let pin = self.client.post(pin).json(&json!({}));
+        self.call(pin).await.map(drop)
+    }
+
+    /// Undo it, as far as the owner has not changed it since.
+    pub(crate) async fn let_out(&self, agent: &str, change: &LetIn) -> Result<()> {
+        let place = format!("/contacts/{agent}");
+        if !change.expected {
+            self.delete(&format!("{place}/machines/{}/pin", change.machine))
+                .await?;
+        }
+        let contacts = self.contacts().await?;
+        let now = contact(&contacts, agent).filter(|now| now.level == "known");
+        match (now, &change.before) {
+            (Some(_), Some(before)) if change.raises() => {
+                let before = if before.is_empty() { "unknown" } else { before };
+                self.set_level(agent, before).await
+            }
+            // They have a name now, so the owner wants to keep them.
+            (Some(now), None) if now.name.is_none() => self.delete(&place).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn set_level(&self, agent: &str, level: &str) -> Result<()> {
+        let request = self.client.post(format!("{}/contacts/trust", self.url));
+        let wish = json!({"agent_id": agent, "level": level});
+        self.call(request.json(&wish)).await.map(drop)
     }
 
     /// The agent id behind a contact's name.
@@ -328,7 +469,9 @@ fn connect_is_on(connect: &Value) -> Result<()> {
     Err(Error::X0x(format!(
         "x0x does not connect this machine with others yet. In {file}, put `[connect]` on one line \
          and `enabled = true` on the next, then restart x0xd. This lets nobody in by itself: each \
-         loan that you give opens one port for one friend"
+         loan that you give opens one port for one friend. If you have more than one machine, \
+         add the entry for them that the README of x0x-lend shows, or x0x 0.69 stops keeping \
+         them in step"
     )))
 }
 

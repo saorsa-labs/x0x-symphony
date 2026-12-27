@@ -493,3 +493,26 @@ async fn taking_back_wins_over_whatever_opens_the_loan() {
     assert!(setup.lending.loans().await.is_empty());
     assert!(setup.x0xd.active().is_empty() && setup.x0xd.ports().is_empty());
 }
+
+#[tokio::test]
+async fn whoever_waits_for_a_turn_is_paused_too() {
+    let setup = setup().await;
+    setup.lending.lend(setup.wish()).await.expect("lent");
+    let friend = setup.friend();
+    let first = friend.ask("forever", true).await.expect("answer");
+    until("the model works", || {
+        setup.model.working.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let pause = async {
+        sleep(Duration::from_millis(200)).await;
+        setup.lending.pause(true).await.expect("paused");
+        drop(first);
+    };
+    let (waited, ()) = tokio::join!(friend.ask("hello", false), pause);
+    let waited = waited.expect("answer");
+    assert_eq!(waited.status(), 429);
+    let why = waited.text().await.expect("text");
+    assert!(why.contains("paused"), "{why}");
+    assert_eq!(setup.model.asked.lock().expect("lock").len(), 1);
+}

@@ -23,6 +23,7 @@ use tokio::{net::TcpListener, task::AbortHandle, time::sleep};
 
 pub const LENDER: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
 pub const FRIEND: &str = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
+const MACHINE: &str = "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c";
 pub type Body = UnsyncBoxBody<Bytes, Infallible>;
 
 #[allow(clippy::unused_async)]
@@ -82,6 +83,12 @@ pub struct X0xd {
     /// Local ends of the ways to others, and what they lead to.
     pub forwards: Mutex<Vec<(Value, AbortHandle)>>,
     pub trusts_lender: AtomicBool,
+    /// The lender's machine, when only that one is expected.
+    pub pinned: Mutex<Option<String>>,
+    pub blocks_lender: AtomicBool,
+    /// The lender is no contact.
+    pub is_strange: AtomicBool,
+    pub was_strange: AtomicBool,
     pub grants: Mutex<Vec<Value>>,
     pub entries: Mutex<Vec<Value>>,
     pub made: AtomicUsize,
@@ -126,17 +133,7 @@ impl X0xd {
                     json!({"acl_summary": {"enabled": on, "loaded_from": "~/acl.toml"}}),
                 )
             }
-            "GET /contacts" => (
-                200,
-                json!({"contacts": [
-                    {"agent_id": FRIEND, "label": "Rowan"},
-                    {
-                        "agent_id": LENDER, "label": "Fern", "trust_level":
-                            if self.trusts_lender.load(Ordering::SeqCst) { "trusted" } else { "known" },
-                    },
-                    {"agent_id": "1", "label": "Sam"}, {"agent_id": "2", "label": "sam"},
-                ]}),
-            ),
+            "GET /contacts" => (200, self.contacts()),
             "GET /grants" => (200, json!({"grants": *grants, "store_error": null})),
             "POST /grants" => {
                 let grant = json!({
@@ -184,7 +181,75 @@ impl X0xd {
                 entries.retain(|entry| entry["id"] != last);
                 (if entries.len() < before { 200 } else { 404 }, json!({}))
             }
+            _ => self.about_lender(what, body),
+        }
+    }
+
+    fn about_lender(&self, what: &str, body: &Value) -> (u16, Value) {
+        match what {
+            "POST /contacts/trust" => {
+                assert!(self.is_strange.swap(false, Ordering::SeqCst));
+                self.was_strange.store(true, Ordering::SeqCst);
+                assert_eq!(*body, json!({"agent_id": LENDER, "level": "known"}));
+                (200, json!({"ok": true}))
+            }
+            _ if what == format!("DELETE /contacts/{LENDER}") => {
+                assert!(self.was_strange.load(Ordering::SeqCst));
+                self.is_strange.store(true, Ordering::SeqCst);
+                (200, json!({"ok": true}))
+            }
+            _ if what == format!("GET /contacts/{LENDER}/machines") => {
+                let pinned = self.pinned.lock().expect("lock").is_some();
+                let machine = json!({"machine_id": MACHINE, "pinned": pinned});
+                (200, json!({"machines": [machine]}))
+            }
+            _ if what == format!("GET /agents/discovered/{LENDER}") => {
+                (200, json!({"agent": {"machine_id": MACHINE}}))
+            }
+            _ if what == format!("POST /contacts/{LENDER}/machines") => {
+                assert_eq!(*body, json!({"machine_id": MACHINE, "pinned": true}));
+                (200, json!({"ok": true}))
+            }
+            _ if what == format!("POST /contacts/{LENDER}/machines/{MACHINE}/pin") => {
+                *self.pinned.lock().expect("lock") = Some(MACHINE.to_owned());
+                (200, json!({"ok": true}))
+            }
+            _ if what == format!("DELETE /contacts/{LENDER}/machines/{MACHINE}/pin") => {
+                *self.pinned.lock().expect("lock") = None;
+                (200, json!({"ok": true}))
+            }
             _ => panic!("nobody has any business with {what}"),
+        }
+    }
+
+    fn contacts(&self) -> Value {
+        let mut contacts = vec![
+            json!({"agent_id": FRIEND, "label": "Rowan"}),
+            json!({"agent_id": "1", "label": "Sam"}),
+            json!({"agent_id": "2", "label": "sam"}),
+        ];
+        if !self.is_strange.load(Ordering::SeqCst) {
+            let was_strange = self.was_strange.load(Ordering::SeqCst);
+            let standing = match self.level() {
+                "known" if self.pinned.lock().expect("lock").is_some() => "trusted",
+                "known" => "stranger",
+                level => level,
+            };
+            contacts.push(json!({
+                "agent_id": LENDER, "label": (!was_strange).then_some("Fern"),
+                "trust_level": self.level(), "dm_standing": standing,
+            }));
+        }
+        json!({"contacts": contacts})
+    }
+
+    fn level(&self) -> &'static str {
+        if self.blocks_lender.load(Ordering::SeqCst) {
+            "blocked"
+        } else if self.trusts_lender.load(Ordering::SeqCst) {
+            "trusted"
+        } else {
+            "known"
         }
     }
 

@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use x0x_symphony_runner_agent::{
     borrowing::{Borrowing, NewBorrow},
     lending::{DayLimits, Lending, NewLoan},
+    reach::{NoAnswer, Role, Said},
     Error,
 };
 
@@ -151,6 +152,11 @@ async fn an_offer_is_looked_at_and_then_borrowed() {
     let loan = setup.borrowing.borrow(wish(&offer.id, "kestrel")).await;
     let loan = loan.expect("borrowed");
     assert_eq!(loan.name, "kestrel");
+    let lent = setup.lending.loans().await.remove(0);
+    assert_eq!(
+        (&loan.offer, lent.offer.as_ref()),
+        (&offer.id, Some(&offer.id))
+    );
     assert!(why(setup.borrowing.borrow(named("two")).await).contains("borrowed already"));
     setup.all_ways_closed().await;
 
@@ -678,4 +684,140 @@ mod jobs {
         })
         .await;
     }
+}
+
+fn talk(text: &str) -> Vec<Said> {
+    vec![Said {
+        role: Role::User,
+        content: text.to_owned(),
+    }]
+}
+
+const SOON: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[tokio::test]
+async fn a_lender_is_expected_on_one_machine_for_as_long_as_the_loan() {
+    let setup = setup(DayLimits::default()).await;
+    let pinned = || setup.x0xd.pinned.lock().expect("lock").is_some();
+    let offer = setup.offer().await;
+    let terms = setup.borrowing.look(&offer).await.expect("terms");
+    assert_eq!(terms.model, "kestrel");
+    assert!(!pinned(), "a look changes nothing");
+    // Another model than the one that was looked at.
+    assert!(setup.borrowing.take(wish(&offer, "heron")).await.is_err());
+    assert!(!pinned(), "nothing was taken");
+
+    let taken = setup.borrowing.take(wish(&offer, "kestrel")).await;
+    assert!(taken.expect("taken").problem.is_none() && pinned());
+    let all = setup.borrowing.list().await.expect("list");
+    assert!(all.borrowed[0].problem.is_none(), "{all:?}");
+    let reach = setup.borrowing.reach("kestrel").await.expect("a way");
+    assert_eq!(
+        reach.answer(&talk("hello"), SOON).await.as_deref(),
+        Ok("hi")
+    );
+    // The next one takes the same way.
+    setup.borrowing.reach("kestrel").await.expect("a way");
+    assert_eq!(setup.x0xd.forwards.lock().expect("lock").len(), 1);
+
+    setup.borrowing.leave("kestrel").await.expect("left");
+    assert!(!pinned() && setup.x0xd.forwards.lock().expect("lock").is_empty());
+    assert!(setup.borrowing.reach("kestrel").await.is_err());
+}
+
+#[tokio::test]
+async fn nobody_is_raised_or_lowered_who_is_fine_or_blocked() {
+    let setup = setup(DayLimits::default()).await;
+    let offer = setup.offer().await;
+    setup.x0xd.blocks_lender.store(true, Ordering::SeqCst);
+    let refused = why(setup.borrowing.take(wish(&offer, "kestrel")).await);
+    assert!(refused.contains("blocked"), "{refused}");
+    setup.x0xd.blocks_lender.store(false, Ordering::SeqCst);
+    setup.trust();
+    let taken = setup.borrowing.take(wish(&offer, "kestrel")).await;
+    taken.expect("taken");
+    assert!(setup.x0xd.pinned.lock().expect("lock").is_none());
+    setup.borrowing.leave("kestrel").await.expect("left");
+}
+
+#[tokio::test]
+async fn whatever_x0x_was_told_is_undone_even_later() {
+    let setup = setup(DayLimits::default()).await;
+    let pinned = || setup.x0xd.pinned.lock().expect("lock").is_some();
+    let strange = || setup.x0xd.is_strange.load(Ordering::SeqCst);
+    let fails = |part| *setup.x0xd.fails.lock().expect("lock") = part;
+    setup.x0xd.is_strange.store(true, Ordering::SeqCst);
+    let offer = setup.offer().await;
+    setup.borrowing.look(&offer).await.expect("terms");
+    assert!(strange() && !pinned(), "a look leaves no contact");
+
+    // x0xd stops half way.
+    fails(Some("POST /contacts/a0"));
+    assert!(setup.borrowing.look(&offer).await.is_err());
+    assert!(strange() && !pinned());
+
+    let taken = setup.borrowing.take(wish(&offer, "kestrel")).await;
+    assert!(taken.is_err());
+    fails(None);
+    let taken = setup.borrowing.take(wish(&offer, "kestrel")).await;
+    taken.expect("taken");
+    assert!(!strange() && pinned());
+    fails(Some("s"));
+    setup.borrowing.leave("kestrel").await.expect("left");
+    assert!(pinned(), "x0xd did not hear of it");
+    fails(None);
+    setup.borrowing.list().await.expect("list");
+    assert!(strange() && !pinned(), "it did now");
+}
+
+#[tokio::test]
+async fn a_machine_that_the_owner_expects_stays_expected() {
+    let setup = setup(DayLimits::default()).await;
+    let offer = setup.offer().await;
+    let taken = setup.borrowing.take(wish(&offer, "kestrel")).await;
+    taken.expect("taken");
+    // The owner takes it away by hand. The loan says what to do.
+    *setup.x0xd.pinned.lock().expect("lock") = None;
+    let all = setup.borrowing.list().await.expect("list");
+    let problem = all.borrowed[0].problem.as_deref();
+    assert!(problem.is_some_and(|why| why.contains("take it again")));
+    setup.borrowing.leave("kestrel").await.expect("left");
+}
+
+#[tokio::test]
+async fn a_talk_says_why_there_is_no_answer() {
+    let setup = setup(DayLimits::default()).await;
+    let offer = setup.offer().await;
+    let taken = setup.borrowing.take(wish(&offer, "kestrel")).await;
+    taken.expect("taken");
+    let reach = setup.borrowing.reach("kestrel").await.expect("a way");
+    let because = |answer: Result<String, NoAnswer>| match answer {
+        Err(NoAnswer::Because(why)) => why,
+        other => panic!("{other:?}"),
+    };
+
+    let key = format!("ghp_{}", "aB3dE6gH9jK2mN5pQ8sT1vW4xY7zA0cF3hJ6");
+    let before = setup.model.asked.lock().expect("lock").len();
+    let kept = reach.answer(&talk(&key), SOON).await;
+    assert!(matches!(kept, Err(NoAnswer::Secret(_))), "{kept:?}");
+    assert_eq!(setup.model.asked.lock().expect("lock").len(), before);
+    let long = reach.answer(&talk("too long"), SOON).await;
+    assert_eq!(long, Err(NoAnswer::TooLong));
+
+    setup.lending.pause(true).await.expect("paused");
+    let paused = because(reach.answer(&talk("hello"), SOON).await);
+    assert_eq!(paused, "the lender has paused this loan");
+    let loans = setup.lending.loans().await;
+    assert_eq!(loans[0].problem.as_deref(), Some("you paused it"));
+    setup.lending.pause(false).await.expect("resumed");
+    setup.lending.on_battery(true);
+    let battery = because(reach.answer(&talk("hello"), SOON).await);
+    assert_eq!(battery, "the lender's computer runs on its battery");
+    setup.lending.on_battery(false);
+    assert!(reach.answer(&talk("hello"), SOON).await.is_ok());
+
+    let id = setup.lending.loans().await[0].id.clone();
+    setup.lending.end(&id).await.expect("ended");
+    let gone = because(reach.answer(&talk("hello"), SOON).await);
+    assert!(gone.contains("does not answer"), "{gone}");
 }

@@ -578,7 +578,7 @@ fn offer(id: &str, trusted: bool) -> serde_json::Value {
 
 async fn stub_borrowed() -> Json<serde_json::Value> {
     let osprey = json!({
-        "name": "osprey", "model": "Org/osprey", "lender": "cc33", "lender_name": "Rowan",
+        "name": "osprey", "offer": "9a8b7c6d", "model": "Org/osprey", "lender": "cc33", "lender_name": "Rowan",
         "ends": 1_800_835_200_u64, "problem": "it has ended",
     });
     let offers = [offer("1a2b3c4d", true), offer("5e6f7a8b", false)];
@@ -596,7 +596,7 @@ async fn stub_offer(Path(id): Path<String>) -> Json<serde_json::Value> {
 async fn stub_borrow(Json(wish): Json<serde_json::Value>) -> Json<serde_json::Value> {
     assert_eq!(wish["model"], "kestrel");
     Json(json!({
-        "name": wish["name"], "model": "kestrel", "lender": "cc33", "lender_name": "Rowan",
+        "name": wish["name"], "offer": "1a2b3c4d", "model": "kestrel", "lender": "cc33", "lender_name": "Rowan",
         "ends": 1_800_835_200_u64, "problem": null,
     }))
 }

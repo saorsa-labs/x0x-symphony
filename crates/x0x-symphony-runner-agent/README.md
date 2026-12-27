@@ -217,7 +217,7 @@ What the friend gets:
   the model's context window, the friend's agent hears so. Some agents then shorten
   their history and go on, as pi does.
 - **Taking turns.** Lent models work on one request at a time, for all friends
-  together. Others wait up to two minutes. One answer takes half an hour at most, and a
+  together. Others wait up to two minutes. One answer takes ten minutes at most, and a
   friend who stops reading it for a minute loses it.
 - **Daily limits.** Requests and tokens are counted from midnight UTC. An answer
   that broke off, or whose server does not state its tokens, counts as a long one.

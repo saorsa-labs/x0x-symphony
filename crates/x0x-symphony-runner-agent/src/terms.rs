@@ -5,7 +5,6 @@
 //! it.
 
 use std::{
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -19,7 +18,7 @@ use tokio::{
 };
 use x0x_symphony_core::{sha256_hex, IssueId};
 
-use crate::{config::JobLimits, Error, Result};
+use crate::{config::JobLimits, files::write, Error, Result};
 
 /// How often the running time is written down.
 const TICK: Duration = Duration::from_secs(15);
@@ -397,44 +396,12 @@ fn unknown(file: &Path, error: &dyn std::fmt::Display) -> Error {
     ))
 }
 
-/// What a file of ours holds, or the default as long as there is none.
-pub(crate) fn load<T: serde::de::DeserializeOwned + Default>(file: &Path) -> Result<T> {
-    match std::fs::read(file) {
-        Ok(text) => serde_json::from_slice(&text).map_err(|error| {
-            Error::config(
-                file.display().to_string(),
-                format!("cannot be read: {error}"),
-            )
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(error) => Err(Error::io(file, error)),
-    }
-}
-
 fn write_used(file: &Path, used: &Used) -> std::result::Result<(), String> {
     let written = serde_json::to_vec(used)
         .map_err(std::io::Error::from)
         .and_then(|text| write(file, &text));
     // Only the kind: other people may read this, and the text has a path.
     written.map_err(|error| format!("cannot write down what the job uses: {}", error.kind()))
-}
-
-/// Write a file that [`load`] reads.
-pub(crate) fn save(file: &Path, what: &impl Serialize) -> Result<()> {
-    serde_json::to_vec_pretty(what)
-        .map_err(std::io::Error::from)
-        .and_then(|text| write(file, &text))
-        .map_err(|error| Error::io(file, error))
-}
-
-/// Replace a file, whole or not at all. Only its owner can read it.
-pub(crate) fn write(file: &Path, text: &[u8]) -> std::io::Result<()> {
-    let folder = file.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(folder)?;
-    let mut new = tempfile::NamedTempFile::new_in(folder)?;
-    new.write_all(text)?;
-    new.persist(file)?;
-    Ok(())
 }
 
 #[cfg(test)]

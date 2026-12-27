@@ -38,6 +38,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that its jobs may use. The lender can read what a job reads, so the project's
   git history is left out. While the lender is away the job waits, and no other
   model takes over.
+- `x0x-lend`: a small program of its own for lending and borrowing, for apps that
+  have no jobs to run. It keeps loans open in the background, pauses them, asks a
+  lender for the terms, and makes an x0x agent that answers with a borrowed model
+  and has no tools. While something is borrowed, x0x expects the lender on one
+  machine, which is less than trusting them.
+- A lender can pause all loans, and lends nothing while the computer runs on its
+  battery.
 - Requests to a borrowed model are searched for keys that are easy to recognize:
   those with a known beginning, private keys, signed tokens, and passwords in
   addresses. The job waits instead of sending one. `made_up_keys` of a project in
