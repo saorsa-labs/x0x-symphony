@@ -152,6 +152,11 @@ async fn an_offer_is_looked_at_and_then_borrowed() {
     let loan = setup.borrowing.borrow(wish(&offer.id, "kestrel")).await;
     let loan = loan.expect("borrowed");
     assert_eq!(loan.name, "kestrel");
+    let lent = setup.lending.loans().await.remove(0);
+    assert_eq!(
+        (&loan.offer, lent.offer.as_ref()),
+        (&offer.id, Some(&offer.id))
+    );
     assert!(why(setup.borrowing.borrow(named("two")).await).contains("borrowed already"));
     setup.all_ways_closed().await;
 

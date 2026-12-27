@@ -89,6 +89,8 @@ pub struct NewBorrow {
 pub struct BorrowedView {
     /// Its name on this machine.
     pub name: String,
+    /// The offer that it came from.
+    pub offer: String,
     /// The model.
     pub model: String,
     /// The x0x agent that lends.
@@ -642,6 +644,7 @@ impl Borrowed {
     ) -> BorrowedView {
         BorrowedView {
             name: name.to_owned(),
+            offer: offer_id(&self.grant),
             model: self.model.clone(),
             lender: self.lender.clone(),
             lender_name,
@@ -900,7 +903,7 @@ fn offer(grant: &Received, lender: &str, contacts: &[Contact]) -> Offer {
 }
 
 /// Says which grant is meant without giving its id away.
-fn offer_id(grant: &str) -> String {
+pub(crate) fn offer_id(grant: &str) -> String {
     sha256_hex(format!("offer {grant}").as_bytes())
         .chars()
         .take(8)

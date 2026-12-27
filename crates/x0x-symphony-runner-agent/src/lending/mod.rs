@@ -40,6 +40,7 @@ use self::{
 };
 use crate::{
     acp::short,
+    borrowing::offer_id,
     config::{check_model_url, expand, is_loopback},
     credential::SignIn,
     discover::{local_model_servers, read_models},
@@ -83,6 +84,8 @@ pub struct NewLoan {
 pub struct LoanView {
     /// Its name on this machine.
     pub id: String,
+    /// What the friend's machine calls the offer, once x0xd has made the grant.
+    pub offer: Option<String>,
     /// What the friend calls the model.
     pub model: String,
     /// The friend, as the owner named them.
@@ -529,6 +532,7 @@ impl Lending {
             .collect();
         LoanView {
             id: id.to_owned(),
+            offer: loan.grant.as_deref().map(offer_id),
             model: loan.name.clone(),
             to: loan.to.clone(),
             agent: loan.agent.clone(),
