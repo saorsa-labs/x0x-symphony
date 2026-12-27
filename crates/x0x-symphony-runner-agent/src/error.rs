@@ -57,6 +57,12 @@ pub enum Error {
     /// x0xd refused something, or did not answer.
     #[error("{0}")]
     X0x(String),
+    /// A friend could come in at the door for the owner's own machines.
+    #[error(
+        "x0x lets a friend reach port {0}, which is for your own machines. End that loan or \
+         grant first"
+    )]
+    FriendComesIn(u16),
     /// There is no such loan.
     #[error("there is no loan {0}")]
     UnknownLoan(String),

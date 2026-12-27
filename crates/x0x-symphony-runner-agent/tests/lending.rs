@@ -516,3 +516,196 @@ async fn whoever_waits_for_a_turn_is_paused_too() {
     assert!(why.contains("paused"), "{why}");
     assert_eq!(setup.model.asked.lock().expect("lock").len(), 1);
 }
+
+/// The door for the owner's other machines, once it is open.
+async fn open_home(setup: &Setup) -> String {
+    let servers = format!("model_servers: [\"{}\"]\n", setup.server);
+    std::fs::write(setup.dir.path().join("agents.yaml"), servers).expect("agents.yaml");
+    setup.lending.open_home(0).await.expect("open");
+    let entries = setup.x0xd.entries.lock().expect("lock");
+    let home = entries
+        .iter()
+        .find(|entry| entry["entry"]["principal"] == "owner");
+    let target = &home.expect("an entry for the owner")["entry"]["targets"][0];
+    format!("http://{}", target.as_str().expect("target"))
+}
+
+fn ask_home(home: &str, model: &str, prompt: &str, stream: bool) -> reqwest::RequestBuilder {
+    let body = json!({
+        "model": model, "stream": stream, "messages": [{"role": "user", "content": prompt}],
+    });
+    client()
+        .post(format!("{home}/v1/chat/completions"))
+        .body(body.to_string())
+}
+
+#[tokio::test]
+async fn my_other_machines_use_every_model_that_chats_here() {
+    let setup = setup().await;
+    let home = open_home(&setup).await;
+    let list = client().get(format!("{home}/v1/models")).send().await;
+    let list: Value = list.expect("answer").json().await.expect("json");
+    let names: Vec<_> = list["data"].as_array().expect("list").iter().collect();
+    assert_eq!(names.len(), 1, "a model in a cloud is not here: {names:?}");
+    assert_eq!(names[0]["id"], "/models/kestrel");
+    assert!(setup.model.asked.lock().expect("lock").is_empty());
+
+    // Pausing is for friends.
+    setup.lending.pause(true).await.expect("paused");
+    setup.lending.on_battery(true);
+    for stream in [false, true] {
+        let answer = ask_home(&home, "/models/kestrel", "hello", stream).send();
+        let answer = answer.await.expect("answer");
+        assert_eq!(answer.status(), 200);
+        let text = answer.text().await.expect("text");
+        assert!(text.contains("/models/kestrel"), "{text}");
+    }
+
+    for model in ["x-cloud", "heron"] {
+        let answer = ask_home(&home, model, "hello", false).send().await;
+        assert_eq!(answer.expect("answer").status(), 404, "{model}");
+    }
+    let page = ask_home(&home, "/models/kestrel", "hello", false)
+        .header("origin", "https://example.com")
+        .send();
+    assert_eq!(page.await.expect("answer").status(), 403);
+    for path in ["/", "/loan", "/api/tags", "/v1/models/../../metrics"] {
+        let answer = client().get(format!("{home}{path}")).send().await;
+        assert_eq!(answer.expect("answer").status(), 404, "{path}");
+    }
+    assert_eq!(setup.model.asked.lock().expect("lock").len(), 2);
+}
+
+#[tokio::test]
+async fn my_other_machines_are_cut_off_when_i_say_so() {
+    let setup = setup().await;
+    let home = open_home(&setup).await;
+    setup.lending.open_home(0).await.expect("open already");
+    assert_eq!(setup.x0xd.ports().len(), 1);
+    let answer = ask_home(&home, "/models/kestrel", "forever", true).send();
+    let mut parts = answer.await.expect("answer").bytes_stream();
+    parts.next().await.expect("part").expect("part");
+
+    // x0xd forgets its list.
+    setup.x0xd.entries.lock().expect("lock").clear();
+    setup.lending.look().await;
+    assert_eq!(
+        setup.x0xd.ports(),
+        [home.trim_start_matches("http://").to_owned()]
+    );
+
+    *setup.x0xd.fails.lock().expect("lock") = Some("acl");
+    setup
+        .lending
+        .close_home()
+        .await
+        .expect_err("x0xd does not hear");
+    while let Some(part) = parts.next().await {
+        if part.is_err() {
+            break;
+        }
+    }
+    assert!(!setup.lending.home_is_open());
+    assert!(client().get(&home).send().await.is_err());
+    // It hears later, without being asked to.
+    *setup.x0xd.fails.lock().expect("lock") = None;
+    assert_eq!(setup.x0xd.ports().len(), 1);
+    setup.lending.look().await;
+    assert!(setup.x0xd.ports().is_empty());
+
+    // It ends with the daemon too.
+    let home = open_home(&setup).await;
+    setup.lending.close().await;
+    assert!(client().get(&home).send().await.is_err());
+    assert!(setup.x0xd.ports().is_empty());
+    setup.lending.open_home(0).await.expect_err("stopping");
+}
+
+#[tokio::test]
+async fn my_other_machines_wait_for_no_queue_of_friends() {
+    let setup = setup().await;
+    setup.lending.lend(setup.wish()).await.expect("lent");
+    let friend = setup.friend();
+    let home = open_home(&setup).await;
+    let first = friend.ask("forever", true).await.expect("answer");
+    until("the model works", || {
+        setup.model.working.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    let later = async {
+        sleep(Duration::from_millis(100)).await;
+        ask_home(&home, "/models/kestrel", "mine", false)
+            .send()
+            .await
+    };
+    let end = async {
+        sleep(Duration::from_millis(300)).await;
+        drop(first);
+    };
+    let (theirs, mine, ()) = tokio::join!(friend.ask("theirs", false), later, end);
+    assert_eq!(theirs.expect("answer").status(), 200);
+    assert_eq!(mine.expect("answer").status(), 200);
+    let asked = setup.model.asked.lock().expect("lock");
+    let order: Vec<_> = asked
+        .iter()
+        .map(|body| body["messages"][0]["content"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(order, ["forever", "mine", "theirs"]);
+    assert_eq!(setup.model.most.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn no_friend_gets_in_through_the_door_for_my_machines() {
+    let setup = setup().await;
+    let free = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = free.local_addr().expect("address").port();
+    let taken = setup.lending.open_home(port).await.expect_err("taken");
+    assert!(taken.to_string().contains("another program"), "{taken}");
+    drop(free);
+
+    let grant = json!({
+        "grant_id": "old", "status": "active", "grantee": {"agent": FRIEND},
+        "caps": [{"connect": {"ports": [port]}}],
+    });
+    setup.x0xd.grants.lock().expect("lock").push(grant);
+    let refused = setup.lending.open_home(port).await.expect_err("a friend");
+    assert!(refused.to_string().contains("friend"), "{refused}");
+    assert!(!setup.lending.home_is_open() && setup.x0xd.ports().is_empty());
+
+    setup.x0xd.grants.lock().expect("lock").clear();
+    for part in ["acl", "diagnostics"] {
+        *setup.x0xd.fails.lock().expect("lock") = Some(part);
+        setup.lending.open_home(port).await.expect_err(part);
+        assert!(!setup.lending.home_is_open(), "{part}");
+    }
+    *setup.x0xd.fails.lock().expect("lock") = None;
+    setup.lending.open_home(port).await.expect("open");
+
+    // Somebody is let in later.
+    setup.lending.look().await;
+    assert!(setup.lending.home_is_open());
+    let grant = json!({
+        "grant_id": "new", "status": "active", "grantee": {"agent": FRIEND},
+        "caps": [{"connect": {"ports": [22, port]}}],
+    });
+    setup.x0xd.grants.lock().expect("lock").push(grant);
+    setup.lending.look().await;
+    assert!(!setup.lending.home_is_open() && setup.x0xd.ports().is_empty());
+}
+
+#[tokio::test]
+async fn what_a_crash_left_open_for_my_machines_is_closed() {
+    let setup = setup().await;
+    let home = open_home(&setup).await;
+    let setup = setup.restarted().await;
+    assert!(client().get(&home).send().await.is_err());
+    assert_eq!(setup.x0xd.ports().len(), 1);
+    setup.lending.look().await;
+    assert!(setup.x0xd.ports().is_empty());
+
+    // It need not ask again.
+    *setup.x0xd.fails.lock().expect("lock") = Some("");
+    let asked = setup.x0xd.made.load(Ordering::SeqCst);
+    setup.lending.look().await;
+    assert_eq!(setup.x0xd.made.load(Ordering::SeqCst), asked);
+}

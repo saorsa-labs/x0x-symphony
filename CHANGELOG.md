@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. The agent runner runs them in its sandbox.
 - Runner events `Activity` and `Stopped`, saved as `activity.jsonl` in the proof
   folder.
+- `x0x-lend home on` lets the owner's other machines use every model on this one,
+  through one port and without a key. Friends cannot reach it. It is off by default.
 
 ### Changed
 

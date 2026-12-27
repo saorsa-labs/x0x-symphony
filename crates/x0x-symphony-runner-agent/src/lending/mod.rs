@@ -7,26 +7,31 @@
 //! What a loan needs from x0xd is put in place, and taken away, step by step,
 //! and any step can fail. So the loans are in a file, and [`Lending::keep`]
 //! compares it with x0xd again and again.
+//!
+//! The owner's other machines have a port of their own, for all models here. It
+//! is closed unless the owner opens it.
 
 mod answer;
 mod ask;
+mod home;
 mod service;
+mod turns;
 mod used;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, PoisonError,
+    },
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
-use tokio::{
-    net::TcpListener,
-    sync::{Mutex, Semaphore},
-};
+use tokio::{net::TcpListener, sync::Mutex};
 
 pub(crate) use self::{
     service::{client, ENDED, RESTS},
@@ -35,7 +40,8 @@ pub(crate) use self::{
 pub use used::{Day, DayLimits};
 
 use self::{
-    service::{hold, Lent, Rest, PAUSED},
+    service::{hold, Lent, Model, Rest, PAUSED},
+    turns::Turns,
     used::Used,
 };
 use crate::{
@@ -46,16 +52,21 @@ use crate::{
     discover::{local_model_servers, read_models},
     door::Door,
     files::{load, save},
-    x0xd::{is_agent_id, X0xd},
+    x0xd::{is_agent_id, LetsIn, X0xd},
     AgentsConfig, Error, Result,
 };
 
-/// Systems do not hand these out to programs that want any free port.
-pub(crate) const PORTS: std::ops::Range<u16> = 28_000..29_000;
+/// Where the owner's other machines find the models of this one.
+pub const HOME_PORT: u16 = 28_000;
+/// Where loans are. Systems do not hand these out to programs that want any
+/// free port. No loan may be on [`HOME_PORT`]: its friend could use everything.
+pub(crate) const PORTS: std::ops::Range<u16> = HOME_PORT + 1..29_000;
 /// x0x allows no longer grant.
 const MOST_DAYS: u32 = 90;
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 const DAY: u64 = 86_400;
+/// Stands where the id of a loan does, and looks like none.
+const HOME: &str = "home";
 
 /// A loan that the owner wants to give.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -158,6 +169,8 @@ struct Doors {
     closed: bool,
     /// `None` is a loan that was taken back, and must not open again.
     open: BTreeMap<String, Option<Door>>,
+    /// For the owner's other machines.
+    home: Option<Door>,
 }
 
 struct State {
@@ -177,9 +190,11 @@ pub struct Lending {
     x0xd: X0xd,
     /// How our lines in x0xd's list begin.
     mark: String,
-    turn: Arc<Semaphore>,
+    turns: Arc<Turns>,
     rest: Arc<Rest>,
     doors: std::sync::Mutex<Doors>,
+    /// x0xd may have a line for a door that is closed.
+    untidy: AtomicBool,
     state: Mutex<State>,
     /// Held as long as we run. Two daemons would undo each other's loans.
     _only_one: std::fs::File,
@@ -205,6 +220,8 @@ impl Lending {
         let folder = data_dir.join("lending");
         let only_one = hold_folder(&folder, "lock")?;
         let mut saved: Saved = load(&folder.join("loans.json"))?;
+        // The last one of us may not have been able to tidy up.
+        let untidy = AtomicBool::new(!saved.mark.is_empty());
         if saved.mark.is_empty() {
             saved.mark = new_id();
         }
@@ -221,10 +238,10 @@ impl Lending {
             mark: format!("x0x-symphony loan {}/", saved.mark),
             data_dir: data_dir.to_path_buf(),
             x0xd: X0xd::new(x0xd_url, x0xd_token)?,
-            // A machine that thinks for one person has little room for two.
-            turn: Arc::new(Semaphore::new(1)),
+            turns: Arc::default(),
             rest,
             doors: std::sync::Mutex::default(),
+            untidy,
             state: Mutex::new(State {
                 saved,
                 used,
@@ -247,10 +264,25 @@ impl Lending {
     /// Compare the loans with x0xd once, and put right what differs.
     pub async fn look(&self) {
         let mut state = self.state.lock().await;
-        if state.saved.loans.is_empty() || self.doors().closed {
+        let (closed, home) = {
+            let doors = self.doors();
+            (doors.closed, doors.home.as_ref().map(Door::port))
+        };
+        let untidy = self.untidy.load(Ordering::Relaxed);
+        if closed || (state.saved.loans.is_empty() && home.is_none() && !untidy) {
             return;
         }
-        let looked = self.put_right(&mut state).await;
+        if let Some(port) = home {
+            if let Err(error @ Error::FriendComesIn(_)) = self.check_no_friend(port).await {
+                tracing::warn!(%error, "the owner's other machines are cut off");
+                self.shut_home().await;
+            }
+        }
+        let looked = if state.saved.loans.is_empty() {
+            self.put_entries_right().await
+        } else {
+            self.put_right(&mut state).await
+        };
         if let Err(error) = &looked {
             tracing::warn!(%error, "cannot look after the loans now");
         }
@@ -317,7 +349,9 @@ impl Lending {
             made = async {
                 self.save(&state.saved)?;
                 self.open(&mut state, &id, &loan, held)?;
-                self.x0xd.add_entry(port, &self.note(&id)).await
+                self.x0xd
+                    .add_entry(LetsIn::Grant, port, &self.note(&id))
+                    .await
             }
             .await;
         }
@@ -327,6 +361,77 @@ impl Lending {
             return Err(error);
         }
         Ok(self.view(&state, &id, &loan))
+    }
+
+    /// Let the owner's other machines use the models here, at `port`. The terms of
+    /// loans do not count for them, and they go before friends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, with nothing opened, when x0x is not ready or somebody
+    /// else could come in.
+    pub async fn open_home(&self, port: u16) -> Result<()> {
+        // Held to the end, so that it is not closed halfway.
+        let state = self.state.lock().await;
+        if self.home_is_open() {
+            return Ok(());
+        }
+        self.x0xd.check_ready().await?;
+        self.check_no_friend(port).await?;
+        let held = hold(port)
+            .await
+            .map_err(|_| Error::X0x(format!("another program uses port {port}")))?;
+        // Our mark has to be the same after the next start.
+        self.save(&state.saved)?;
+        let door = home::open(held, self.data_dir.clone(), Arc::clone(&self.turns))?;
+        {
+            let mut doors = self.doors();
+            if doors.closed {
+                return Err(Error::X0x("the daemon is stopping".to_owned()));
+            }
+            doors.home = Some(door);
+        }
+        let told = self.put_entries_right().await;
+        if told.is_err() {
+            self.shut_home().await;
+        }
+        told
+    }
+
+    /// Cut the owner's other machines off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when x0xd was not told. They are cut off all the same.
+    pub async fn close_home(&self) -> Result<()> {
+        self.shut_home().await;
+        let _state = self.state.lock().await;
+        // It may have been about to open.
+        self.shut_home().await;
+        self.put_entries_right().await
+    }
+
+    /// There is no key at that door, so x0x must let no friend come to it.
+    async fn check_no_friend(&self, port: u16) -> Result<()> {
+        let grants = self.x0xd.grants().await?;
+        let mut active = grants.iter().filter(|grant| grant.active);
+        if active.any(|grant| grant.ports.contains(&u64::from(port))) {
+            return Err(Error::FriendComesIn(port));
+        }
+        Ok(())
+    }
+
+    async fn shut_home(&self) {
+        let door = self.doors().home.take();
+        if let Some(door) = door {
+            door.close().await;
+        }
+    }
+
+    /// Whether the owner's other machines can use the models here.
+    #[must_use]
+    pub fn home_is_open(&self) -> bool {
+        self.doors().home.is_some()
     }
 
     /// Answer nothing new, or go on. The loans stay, and friends are told why.
@@ -393,18 +498,23 @@ impl Lending {
         })
     }
 
-    /// Close every loan until the next start. While nothing of ours listens, no
+    /// Close every loan, and the door for the owner's machines, until the next start. While nothing of ours listens, no
     /// other program must be reachable on its port.
     pub async fn close(&self) {
-        let open = {
+        let open: Vec<_> = {
             let mut doors = self.doors();
             doors.closed = true;
-            std::mem::take(&mut doors.open)
+            let loans = std::mem::take(&mut doors.open);
+            loans
+                .into_values()
+                .flatten()
+                .chain(doors.home.take())
+                .collect()
         };
         if open.is_empty() {
             return;
         }
-        for door in open.into_values().flatten() {
+        for door in open {
             door.close().await;
         }
         // Nothing is open, so this takes away every line of ours.
@@ -432,7 +542,7 @@ impl Lending {
 
     async fn find_server(&self, wish: &NewLoan) -> Result<String> {
         let model = &wish.model;
-        if model.ends_with("-cloud") || model.ends_with(":cloud") {
+        if in_a_cloud(model) {
             return Err(Error::config(
                 "model",
                 "this model runs in a provider's cloud, on your account. Only models on this \
@@ -493,17 +603,19 @@ impl Lending {
         };
         let lent = Lent {
             key,
-            name: loan.name.clone(),
-            model: loan.model.clone(),
-            server: loan.server.clone(),
-            sign_in: sign_in(loan.key_file.as_deref()),
+            model: Model {
+                name: loan.name.clone(),
+                id: loan.model.clone(),
+                server: loan.server.clone(),
+                sign_in: sign_in(loan.key_file.as_deref()),
+            },
             ends: loan.ends,
             terms: json!({
                 "what": "x0x-symphony loan", "version": 1, "model": loan.name,
                 "api": "openai", "ends": loan.ends, "limits": loan.limits,
             }),
             used,
-            turn: Arc::clone(&self.turn),
+            turns: Arc::clone(&self.turns),
             rest: Arc::clone(&self.rest),
         };
         let mut doors = self.doors();
@@ -587,14 +699,18 @@ impl Lending {
         self.put_entries_right().await
     }
 
-    /// x0xd's list has a line for each open loan, and no other line of ours.
+    /// x0xd's list has a line for each open door, and no other line of ours.
     async fn put_entries_right(&self) -> Result<()> {
-        let mut wanted: BTreeMap<String, u16> = self
-            .doors()
-            .open
-            .iter()
-            .filter_map(|(id, door)| Some((self.note(id), door.as_ref()?.port())))
-            .collect();
+        self.untidy.store(true, Ordering::Relaxed);
+        let mut wanted: BTreeMap<String, (LetsIn, u16)> = {
+            let doors = self.doors();
+            let loans = doors.open.iter().filter_map(|(id, door)| {
+                Some((self.note(id), (LetsIn::Grant, door.as_ref()?.port())))
+            });
+            let home = doors.home.iter();
+            let home = home.map(|door| (self.note(HOME), (LetsIn::Owner, door.port())));
+            loans.chain(home).collect()
+        };
         let mut result = Ok(());
         for entry in self.x0xd.entries().await? {
             if entry.note.starts_with(&self.mark) && wanted.remove(&entry.note).is_none() {
@@ -602,15 +718,16 @@ impl Lending {
                 result = self.x0xd.remove_entry(&entry.id).await.and(result);
             }
         }
-        for (note, port) in wanted {
+        for (note, (who, port)) in wanted {
             if !self.doors().closed {
-                result = self.x0xd.add_entry(port, &note).await.and(result);
+                result = self.x0xd.add_entry(who, port, &note).await.and(result);
             }
         }
+        self.untidy.store(result.is_err(), Ordering::Relaxed);
         result
     }
 
-    /// Our line in x0xd's list for this loan.
+    /// Our line in x0xd's list for this loan, or for [`HOME`].
     fn note(&self, id: &str) -> String {
         format!("{}{id}", self.mark)
     }
@@ -691,6 +808,12 @@ impl Lending {
 
 fn used_file(folder: &Path, id: &str) -> PathBuf {
     folder.join(format!("used-{id}.json"))
+}
+
+/// Some servers list models that a provider runs, on the owner's account.
+fn in_a_cloud(model: &str) -> bool {
+    let name = model.to_lowercase();
+    name.ends_with("-cloud") || name.ends_with(":cloud")
 }
 
 fn no_model(model: &str, offered: &[String]) -> Error {

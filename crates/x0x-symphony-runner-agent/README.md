@@ -237,7 +237,7 @@ What to know:
 - The daemon does not know how busy the machine is, or whether it runs on battery.
 - If the daemon is killed, or x0xd does not answer while it stops, x0x still lets
   the friend through to the loan's port. Nothing listens there until the next start, unless another
-  program takes this very port, between 28000 and 28999.
+  program takes this very port, between 28001 and 28999.
 - Loans belong to the x0x agent that gave them and to one running daemon per data
   folder. With another agent, or in a second daemon, they stay closed.
 - The key that comes with a loan is the grant's id, which programs with access to

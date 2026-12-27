@@ -17,6 +17,8 @@ pub(crate) enum Ask {
     Unlend(String),
     Pause(bool),
     Battery(bool),
+    /// Without a word, only how it is.
+    Home(Option<bool>),
 }
 
 #[cfg(unix)]

@@ -28,7 +28,7 @@ mod unix {
     };
     use x0x_symphony_runner_agent::{
         files::{load, save},
-        lending::Lending,
+        lending::{Lending, HOME_PORT},
     };
 
     use super::{Place, Result};
@@ -46,12 +46,18 @@ mod unix {
     struct Settings {
         #[serde(default)]
         lends_on_battery: bool,
+        /// The owner's other machines may use the models here.
+        #[serde(default)]
+        home: bool,
     }
 
     struct Keeper {
         lending: Lending,
         file: std::path::PathBuf,
         settings: std::sync::Mutex<Settings>,
+        /// Why the door for the owner's other machines is not open. Held while
+        /// it is opened or closed, so that `look` does not undo it.
+        home: tokio::sync::Mutex<Option<String>>,
     }
 
     /// Run until somebody stops it, or until it should start again: when x0xd has
@@ -65,6 +71,7 @@ mod unix {
             lending,
             file,
             settings,
+            home: tokio::sync::Mutex::default(),
         });
         // Nobody else can be there: `Lending` holds the folder.
         let socket = place.data.join(SOCKET);
@@ -132,6 +139,49 @@ mod unix {
         async fn look(&self) {
             self.look_at_power().await;
             self.lending.look().await;
+            let mut why = self.home.lock().await;
+            if self.settings().home {
+                let opened = self.lending.open_home(HOME_PORT).await;
+                *why = opened.err().map(|error| error.to_string());
+            }
+        }
+
+        fn set(&self, change: impl FnOnce(&mut Settings)) -> Result<()> {
+            let mut settings = self.settings();
+            let mut next = *settings;
+            change(&mut next);
+            save(&self.file, &next)?;
+            *settings = next;
+            Ok(())
+        }
+
+        /// Open or close the door for the owner's other machines, and say how it is.
+        async fn home(&self, turn: Option<bool>) -> Result<Value> {
+            let mut why = self.home.lock().await;
+            match turn {
+                Some(true) => {
+                    self.lending.open_home(HOME_PORT).await?;
+                    if let Err(error) = self.set(|settings| settings.home = true) {
+                        // What it does not manage, `look` does.
+                        let _ = self.lending.close_home().await;
+                        return Err(error);
+                    }
+                    *why = None;
+                }
+                Some(false) => {
+                    let saved = self.set(|settings| settings.home = false);
+                    *why = None;
+                    self.lending.close_home().await?;
+                    saved?;
+                }
+                None => {}
+            }
+            Ok(json!({
+                "on": self.settings().home,
+                "open": self.lending.home_is_open(),
+                "port": HOME_PORT,
+                "problem": *why,
+            }))
         }
 
         async fn look_at_power(&self) {
@@ -147,15 +197,9 @@ mod unix {
                 }
                 Ask::Unlend(id) => return Ok(json!({"ended": self.lending.end(&id).await?})),
                 Ask::Pause(paused) => self.lending.pause(paused).await?,
+                Ask::Home(turn) => return self.home(turn).await,
                 Ask::Battery(allowed) => {
-                    {
-                        let mut settings = self.settings();
-                        let next = Settings {
-                            lends_on_battery: allowed,
-                        };
-                        save(&self.file, &next)?;
-                        *settings = next;
-                    }
+                    self.set(|settings| settings.lends_on_battery = allowed)?;
                     self.look_at_power().await;
                 }
                 Ask::Loans => {}

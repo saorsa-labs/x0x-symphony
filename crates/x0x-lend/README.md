@@ -26,6 +26,19 @@ x0x-lend unlend 1a2b3c4d
   `x0x-lend battery yes`.
 - `unlend` cuts your friend off at once.
 
+## Your own machines
+
+```sh
+x0x-lend home on
+x0x-lend home
+x0x-lend home off
+```
+
+Your other machines, those with the same owner, can then use every model that runs
+here, through port 28000. They need no key and have no limit. They go before friends,
+and `pause` and the battery do not stop them. Friends cannot reach this port, and web
+pages are refused. It is off until you say `on`.
+
 ## Borrowing
 
 ```sh

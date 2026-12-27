@@ -48,7 +48,7 @@ enum What {
     },
     /// Keep the loans open. `lend` and the like need this to run.
     Serve,
-    /// Run `serve` whenever you are signed in, or stop that.
+    /// Run `serve` whenever you are signed in, or stop that. Then nothing is lent.
     Background {
         #[command(subcommand)]
         turn: Turn,
@@ -91,6 +91,12 @@ enum What {
         /// Whether they may.
         #[arg(value_parser = clap::builder::BoolishValueParser::new(), action = clap::ArgAction::Set)]
         allowed: bool,
+    },
+    /// Let your own other machines use every model here, or stop that. Without a
+    /// word, say how it is.
+    Home {
+        #[command(subcommand)]
+        turn: Option<Turn>,
     },
     #[command(flatten)]
     Borrow(Borrow),
@@ -137,7 +143,7 @@ enum Borrow {
 enum Turn {
     /// From now on.
     On,
-    /// Not any more. Nothing is lent then.
+    /// Not any more.
     Off,
 }
 
@@ -214,6 +220,10 @@ async fn run(args: Args) -> Result<Value> {
         What::Pause => control::ask(&place, &Ask::Pause(true)).await,
         What::Resume => control::ask(&place, &Ask::Pause(false)).await,
         What::Battery { allowed } => control::ask(&place, &Ask::Battery(allowed)).await,
+        What::Home { turn } => {
+            let on = turn.map(|turn| matches!(turn, Turn::On));
+            control::ask(&place, &Ask::Home(on)).await
+        }
         What::Talk { name } => Ok(Value::String(talk::answer(&place, &name).await?)),
         What::Agent { what } => agent::run(&place, what).await,
         What::Borrow(what) => {

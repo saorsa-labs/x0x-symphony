@@ -89,6 +89,16 @@ impl LetIn {
     }
 }
 
+/// Whom a line of that list lets in.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LetsIn {
+    /// Those with a grant for the port.
+    Grant,
+    /// The owner's other machines.
+    Owner,
+}
+
 /// A line of the list of who may connect to what.
 pub(crate) struct Entry {
     pub(crate) id: String,
@@ -193,7 +203,7 @@ impl X0xd {
         let id = text(&me, "agent_id").ok_or_else(|| odd("agent id"))?;
         if text(&me, "user_id").is_none() {
             return Err(Error::X0x(
-                "x0x does not know who owns this machine, so nothing can be lent. Run \
+                "x0x does not know who owns this machine, so it lets nobody in. Run \
                  `x0x user-id create`, then restart x0xd"
                     .to_owned(),
             ));
@@ -446,10 +456,10 @@ impl X0xd {
         Ok(entries.into_iter().flatten().collect())
     }
 
-    /// Let those with a grant for it reach `port`.
-    pub(crate) async fn add_entry(&self, port: u16, note: &str) -> Result<()> {
+    /// Let `who` reach `port`.
+    pub(crate) async fn add_entry(&self, who: LetsIn, port: u16, note: &str) -> Result<()> {
         let entry = json!({
-            "principal": "grant", "targets": [format!("{HERE}:{port}")], "description": note,
+            "principal": who, "targets": [format!("{HERE}:{port}")], "description": note,
         });
         let request = self.client.post(format!("{}/acl/connect", self.url));
         self.call(request.json(&entry)).await.map(drop)

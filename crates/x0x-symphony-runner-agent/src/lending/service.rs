@@ -1,8 +1,10 @@
 //! What a friend finds behind the port of their loan: one model, and nothing
-//! else of the server or the machine.
+//! else of the server or the machine. Passing a request on to a model is here
+//! too, for them and for the owner's other machines.
 
 use std::{
     convert::Infallible,
+    future::Future,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -31,6 +33,7 @@ use super::{
     answer::{rebuild as rebuild_answer, Lines},
     ask::{rebuild as rebuild_request, Asked, Refusal},
     now,
+    turns::Turns,
     used::{until_tomorrow, Charge, Used, USED_UP},
 };
 use crate::{
@@ -56,9 +59,9 @@ const UNREAD_LIMIT: Duration = if cfg!(test) {
     Duration::from_mins(1)
 };
 /// How long a request waits for its turn.
-const WAIT_LIMIT: Duration = Duration::from_mins(2);
-/// Requests of one friend that may wait or be answered.
-const MOST_WAITING: usize = 4;
+pub(super) const WAIT_LIMIT: Duration = Duration::from_mins(2);
+/// Requests at one door that may wait or be answered.
+pub(super) const MOST_WAITING: usize = 4;
 
 /// What a friend is told when the time of the loan is over.
 pub(crate) const ENDED: &str = "this loan has ended";
@@ -88,33 +91,37 @@ impl Rest {
 }
 
 /// In the words of `OpenAI`, which agents know.
-const TOO_LONG: &str = "the request is too long: it exceeds the context window of the lent model";
+const TOO_LONG: &str = "the request is too long: it exceeds the context window of the model";
 
-type Body = UnsyncBoxBody<Bytes, Infallible>;
+pub(super) type Body = UnsyncBoxBody<Bytes, Infallible>;
+
+/// A model on this machine.
+pub(super) struct Model {
+    /// What those who ask call it.
+    pub(super) name: String,
+    /// What its server calls it.
+    pub(super) id: String,
+    pub(super) server: String,
+    pub(super) sign_in: SignIn,
+}
 
 /// The model, and what a friend may do with it.
 pub(super) struct Lent {
     /// The id of the grant. x0x gives it to this friend only. x0x itself makes
     /// sure who connects; this keeps out other programs on both machines.
     pub(super) key: String,
-    /// What the friend calls the model.
-    pub(super) name: String,
-    /// What its server calls it.
-    pub(super) model: String,
-    pub(super) server: String,
-    pub(super) sign_in: SignIn,
+    pub(super) model: Model,
     pub(super) ends: u64,
     /// What `GET /loan` says besides what is used today.
     pub(super) terms: serde_json::Value,
     pub(super) used: Arc<Used>,
-    /// All friends take turns at the machine's models.
-    pub(super) turn: Arc<Semaphore>,
+    pub(super) turns: Arc<Turns>,
     pub(super) rest: Arc<Rest>,
 }
 
 /// When the connection ends, whatever is still going on. Not before the model
 /// has started.
-type End = watch::Sender<Option<Instant>>;
+pub(super) type End = watch::Sender<Option<Instant>>;
 
 struct Service {
     lent: Lent,
@@ -123,10 +130,28 @@ struct Service {
 }
 
 /// Held while the model works on a request.
-struct Work {
-    charge: Charge,
+pub(super) struct Work {
+    /// The owner's own requests are not counted.
+    charge: Option<Charge>,
     _turn: OwnedSemaphorePermit,
     _place: OwnedSemaphorePermit,
+}
+
+impl Work {
+    pub(super) const fn own(turn: OwnedSemaphorePermit, place: OwnedSemaphorePermit) -> Self {
+        Self {
+            charge: None,
+            _turn: turn,
+            _place: place,
+        }
+    }
+
+    /// What it took, if the server said so.
+    const fn took(&mut self, tokens: Option<u64>) {
+        if let Some(charge) = &mut self.charge {
+            charge.tokens = tokens;
+        }
+    }
 }
 
 pub(crate) fn client() -> Result<reqwest::Client> {
@@ -144,15 +169,26 @@ pub(super) fn open(listener: TcpListener, lent: Lent) -> Result<Door> {
         client: client()?,
         waiting: Arc::new(Semaphore::new(MOST_WAITING)),
     });
-    Door::on(listener, move |stream| serve(Arc::clone(&service), stream))
+    Door::on(listener, move |stream| {
+        let service = Arc::clone(&service);
+        serve(stream, move |request, end| {
+            let service = Arc::clone(&service);
+            async move { service.answer(request, &end).await }
+        })
+    })
 }
 
-async fn serve(service: Arc<Service>, stream: TcpStream) {
+/// Answer one connection, and end it when its time is over.
+pub(super) async fn serve<F, Fut>(stream: TcpStream, answer: F)
+where
+    F: Fn(Request<Incoming>, Arc<End>) -> Fut,
+    Fut: Future<Output = Response<Body>>,
+{
     let (end, mut ends) = watch::channel(None);
     let end: Arc<End> = Arc::new(end);
     let answer = service_fn(move |request| {
-        let (service, end) = (Arc::clone(&service), Arc::clone(&end));
-        async move { Ok::<_, Infallible>(service.answer(request, &end).await) }
+        let answer = answer(request, Arc::clone(&end));
+        async move { Ok::<_, Infallible>(answer.await) }
     });
     let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -200,7 +236,7 @@ impl Service {
                 reply(StatusCode::OK, terms.to_string())
             }
             (&Method::GET, "/v1/models") => {
-                let model = json!({"id": self.lent.name, "object": "model", "created": 0, "owned_by": "lender"});
+                let model = json!({"id": self.lent.model.name, "object": "model", "created": 0, "owned_by": "lender"});
                 let list = json!({"object": "list", "data": [model]});
                 reply(StatusCode::OK, list.to_string())
             }
@@ -217,7 +253,6 @@ impl Service {
         request: Request<Incoming>,
         end: &Arc<End>,
     ) -> std::result::Result<Response<Body>, Refusal> {
-        let busy = |why: &str| (StatusCode::TOO_MANY_REQUESTS, why.to_owned());
         if let Some(why) = self.lent.rest.why() {
             skip(request.into_body()).await;
             return Err(busy(why));
@@ -230,14 +265,10 @@ impl Service {
             skip(request.into_body()).await;
             return Err(busy("you have too many requests waiting"));
         };
-        let body = Limited::new(request.into_body(), LARGEST_REQUEST).collect();
-        let Ok(Ok(body)) = timeout(REQUEST_LIMIT, body).await else {
-            let why = "the request is too large, too slow or was cut off";
-            return Err((StatusCode::PAYLOAD_TOO_LARGE, why.to_owned()));
-        };
-        let asked = rebuild_request(&body.to_bytes(), &self.lent.name, &self.lent.model)?;
-        let turn = timeout(WAIT_LIMIT, Arc::clone(&self.lent.turn).acquire_owned());
-        let Ok(Ok(turn)) = turn.await else {
+        let body = read_body(request.into_body()).await?;
+        let model = &self.lent.model;
+        let asked = rebuild_request(&body, &model.name, &model.id)?;
+        let Ok(Some(turn)) = timeout(WAIT_LIMIT, self.lent.turns.friend()).await else {
             return Err(busy("the lent model is busy. Try again soon"));
         };
         // Much can happen while somebody waits.
@@ -253,34 +284,33 @@ impl Service {
             .start(asked.tokens)
             .map_err(|why| busy(&why))?;
         let work = Work {
-            charge,
+            charge: Some(charge),
             _turn: turn,
             _place: place,
         };
-        end.send_replace(Some(Instant::now() + ANSWER_LIMIT));
-        self.pass_on(asked, work, end).await
+        model.answer(&self.client, asked, work, end).await
     }
+}
 
-    async fn pass_on(
+impl Model {
+    /// Pass a request on, and its answer back.
+    pub(super) async fn answer(
         &self,
+        client: &reqwest::Client,
         asked: Asked,
         mut work: Work,
         end: &Arc<End>,
     ) -> std::result::Result<Response<Body>, Refusal> {
-        let away = || {
-            let why = "the lent model does not answer on the lender's machine";
-            (StatusCode::BAD_GATEWAY, why.to_owned())
-        };
-        let mut request = self
-            .client
-            .post(format!("{}/chat/completions", self.lent.server))
+        end.send_replace(Some(Instant::now() + ANSWER_LIMIT));
+        let mut request = client
+            .post(format!("{}/chat/completions", self.server))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT_ENCODING, "identity")
             .body(asked.body);
-        let key = self.lent.sign_in.read().await.map_err(|error| {
-            work.charge.tokens = Some(0);
-            tracing::warn!(%error, "the lent model's own key");
-            away()
+        let key = self.sign_in.read().await.map_err(|error| {
+            work.took(Some(0));
+            tracing::warn!(%error, "the model's own key");
+            no_answer()
         })?;
         if let Some(key) = &key {
             request = request.bearer_auth(key.reveal());
@@ -292,32 +322,32 @@ impl Service {
                 // An agent that reads that its request is too long can shorten
                 // it and try again.
                 let status = answer.status();
-                tracing::warn!(%status, "a lent model's server refused a request");
-                work.charge.tokens = Some(0);
+                tracing::warn!(%status, "a model's server refused a request");
+                work.took(Some(0));
                 let why = match status {
                     StatusCode::PAYLOAD_TOO_LARGE => TOO_LONG,
                     StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
                         if is_too_long(&error_text(answer, None).await) {
                             TOO_LONG
                         } else {
-                            "the lent model does not accept this request"
+                            "the model does not accept this request"
                         }
                     }
-                    _ => return Err(away()),
+                    _ => return Err(no_answer()),
                 };
                 return Err((StatusCode::BAD_REQUEST, why.to_owned()));
             }
             Err(error) => {
                 if error.is_connect() {
-                    work.charge.tokens = Some(0);
+                    work.took(Some(0));
                 }
-                return Err(away());
+                return Err(no_answer());
             }
         };
         if asked.streamed {
             return Ok(self.streamed(answer, work, Arc::clone(end)));
         }
-        self.whole(answer, work).await.ok_or_else(away)
+        self.whole(answer, work).await.ok_or_else(no_answer)
     }
 
     async fn whole(&self, answer: reqwest::Response, mut work: Work) -> Option<Response<Body>> {
@@ -332,8 +362,8 @@ impl Service {
                 return None;
             }
         }
-        work.charge.tokens = scan.total();
-        let text = rebuild_answer(&text, &self.lent.name)?;
+        work.took(scan.total());
+        let text = rebuild_answer(&text, &self.name)?;
         Some(with_body(StatusCode::OK, "application/json", full(text)))
     }
 
@@ -341,7 +371,7 @@ impl Service {
         let last = *end.borrow();
         let state = (
             answer.bytes_stream(),
-            Lines::new(self.lent.name.clone()),
+            Lines::new(self.name.clone()),
             UsageScan::new(true),
             Some(work),
         );
@@ -359,7 +389,7 @@ impl Service {
                 };
                 if lines.is_over() {
                     if let Some(mut work) = work.take() {
-                        work.charge.tokens = scan.total();
+                        work.took(scan.total());
                     }
                 }
                 // We are asked for the next part once this one is on its way.
@@ -373,9 +403,27 @@ impl Service {
     }
 }
 
+pub(super) fn busy(why: &str) -> Refusal {
+    (StatusCode::TOO_MANY_REQUESTS, why.to_owned())
+}
+
+fn no_answer() -> Refusal {
+    let why = "the model does not answer on its machine";
+    (StatusCode::BAD_GATEWAY, why.to_owned())
+}
+
+pub(super) async fn read_body(body: Incoming) -> std::result::Result<Bytes, Refusal> {
+    let body = Limited::new(body, LARGEST_REQUEST).collect();
+    let Ok(Ok(body)) = timeout(REQUEST_LIMIT, body).await else {
+        let why = "the request is too large, too slow or was cut off";
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, why.to_owned()));
+    };
+    Ok(body.to_bytes())
+}
+
 /// Read a request that is refused anyway. Otherwise the connection breaks, and
 /// the friend never sees why.
-async fn skip(body: Incoming) {
+pub(super) async fn skip(body: Incoming) {
     let mut body = Limited::new(body, LARGEST_REQUEST);
     let _ = timeout(REQUEST_LIMIT, async {
         while let Some(Ok(_)) = body.frame().await {}
@@ -404,7 +452,7 @@ fn is_too_long(error: &str) -> bool {
     words.iter().any(|phrase| error.contains(phrase))
 }
 
-fn refusal(status: StatusCode, why: &str) -> Response<Body> {
+pub(super) fn refusal(status: StatusCode, why: &str) -> Response<Body> {
     let error = json!({"error": {"message": why, "type": "lender"}});
     let mut response = reply(status, error.to_string());
     if status == StatusCode::TOO_MANY_REQUESTS {
@@ -416,7 +464,7 @@ fn refusal(status: StatusCode, why: &str) -> Response<Body> {
     response
 }
 
-fn reply(status: StatusCode, text: String) -> Response<Body> {
+pub(super) fn reply(status: StatusCode, text: String) -> Response<Body> {
     with_body(status, "application/json", full(text.into_bytes()))
 }
 
@@ -492,20 +540,22 @@ mod tests {
     #[tokio::test]
     async fn a_friend_who_stops_reading_does_not_hold_the_model() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let turn = Arc::new(Semaphore::new(1));
+        let turns = Arc::new(Turns::default());
         let listener = hold(0).await.expect("bind");
         let address = listener.local_addr().expect("address");
         let used = Used::open(dir.path().join("used.json"), DayLimits::default());
         let lent = Lent {
             key: "key".to_owned(),
-            name: "kestrel".to_owned(),
-            model: "kestrel".to_owned(),
-            server: endless().await,
-            sign_in: SignIn::None,
+            model: Model {
+                name: "kestrel".to_owned(),
+                id: "kestrel".to_owned(),
+                server: endless().await,
+                sign_in: SignIn::None,
+            },
             ends: u64::MAX,
             terms: json!({}),
             used: used.expect("used"),
-            turn: Arc::clone(&turn),
+            turns: Arc::clone(&turns),
             rest: Arc::default(),
         };
         let _door = open(listener, lent).expect("open");
@@ -524,8 +574,11 @@ mod tests {
         while reading.elapsed() < UNREAD_LIMIT * 2 {
             assert!(friend.read(&mut part).await.expect("read") > 0);
         }
-        assert_eq!(turn.available_permits(), 0, "the model is busy");
-        let free = timeout(UNREAD_LIMIT * 10, turn.acquire()).await;
-        assert!(free.is_ok(), "others get their turn");
+        assert!(!turns.is_free(), "the model is busy");
+        let free = timeout(UNREAD_LIMIT * 10, turns.friend()).await;
+        assert!(
+            free.is_ok_and(|turn| turn.is_some()),
+            "others get their turn"
+        );
     }
 }
