@@ -16,7 +16,7 @@ mod used;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Arc, PoisonError},
+    sync::{atomic::Ordering, Arc, PoisonError},
     time::Duration,
 };
 
@@ -29,13 +29,13 @@ use tokio::{
 };
 
 pub(crate) use self::{
-    service::{client, ENDED},
+    service::{client, ENDED, RESTS},
     used::USED_UP,
 };
 pub use used::{Day, DayLimits};
 
 use self::{
-    service::{hold, Lent},
+    service::{hold, Lent, Rest, PAUSED},
     used::Used,
 };
 use crate::{
@@ -44,7 +44,7 @@ use crate::{
     credential::SignIn,
     discover::{local_model_servers, read_models},
     door::Door,
-    terms::{load, save},
+    files::{load, save},
     x0xd::{is_agent_id, X0xd},
     AgentsConfig, Error, Result,
 };
@@ -129,6 +129,9 @@ struct Saved {
     /// The x0x agent that lends. Another one knows nothing of these loans.
     agent: String,
     loans: BTreeMap<String, Loan>,
+    /// The owner wants no requests answered for now.
+    #[serde(default)]
+    paused: bool,
 }
 
 /// What came of taking a loan back. The friend is cut off in any case.
@@ -172,6 +175,7 @@ pub struct Lending {
     /// How our lines in x0xd's list begin.
     mark: String,
     turn: Arc<Semaphore>,
+    rest: Arc<Rest>,
     doors: std::sync::Mutex<Doors>,
     state: Mutex<State>,
     /// Held as long as we run. Two daemons would undo each other's loans.
@@ -207,6 +211,8 @@ impl Lending {
             Some((id.clone(), used))
         });
         let used = used.collect();
+        let rest = Arc::new(Rest::default());
+        rest.paused.store(saved.paused, Ordering::Relaxed);
         Ok(Self {
             folder,
             mark: format!("x0x-symphony loan {}/", saved.mark),
@@ -214,6 +220,7 @@ impl Lending {
             x0xd: X0xd::new(x0xd_url, x0xd_token)?,
             // A machine that thinks for one person has little room for two.
             turn: Arc::new(Semaphore::new(1)),
+            rest,
             doors: std::sync::Mutex::default(),
             state: Mutex::new(State {
                 saved,
@@ -317,6 +324,30 @@ impl Lending {
             return Err(error);
         }
         Ok(self.view(&state, &id, &loan))
+    }
+
+    /// Answer nothing new, or go on. The loans stay, and friends are told why.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when it cannot be written down. It is done all the same.
+    pub async fn pause(&self, paused: bool) -> Result<()> {
+        self.rest.paused.store(paused, Ordering::Relaxed);
+        let mut state = self.state.lock().await;
+        state.saved.paused = paused;
+        self.save(&state.saved)
+    }
+
+    /// Whether the owner paused all loans.
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.rest.paused.load(Ordering::Relaxed)
+    }
+
+    /// Answer nothing new while the machine runs on its battery. Whoever runs
+    /// this has to notice.
+    pub fn on_battery(&self, is: bool) {
+        self.rest.on_battery.store(is, Ordering::Relaxed);
     }
 
     /// The loans, those being taken back too.
@@ -470,6 +501,7 @@ impl Lending {
             }),
             used,
             turn: Arc::clone(&self.turn),
+            rest: Arc::clone(&self.rest),
         };
         let mut doors = self.doors();
         if doors.closed {
@@ -490,6 +522,10 @@ impl Lending {
             .into_iter()
             .chain(&state.trouble)
             .map(String::as_str)
+            .chain(self.rest.why().map(|why| match why {
+                PAUSED => "you paused it",
+                _ => "this computer runs on its battery",
+            }))
             .collect();
         LoanView {
             id: id.to_owned(),
@@ -666,10 +702,7 @@ pub(crate) fn hold_folder(folder: &Path, lock: &str) -> Result<std::fs::File> {
         .map_err(|error| Error::io(&file, error))?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::config(
-            folder.display().to_string(),
-            "another daemon already uses this folder",
-        )),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::FolderInUse(folder.to_owned())),
         Err(std::fs::TryLockError::Error(error)) => Err(Error::io(file, error)),
     }
 }

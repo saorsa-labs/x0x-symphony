@@ -1,7 +1,14 @@
 //! What a friend finds behind the port of their loan: one model, and nothing
 //! else of the server or the machine.
 
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
@@ -41,7 +48,7 @@ const REQUEST_LIMIT: Duration = Duration::from_mins(1);
 const HEAD_LIMIT: Duration = Duration::from_secs(10);
 const CONNECT_LIMIT: Duration = Duration::from_secs(15);
 /// The whole of one answer, from the moment the model starts on it.
-const ANSWER_LIMIT: Duration = Duration::from_mins(30);
+const ANSWER_LIMIT: Duration = Duration::from_mins(10);
 /// How long a friend may leave an answer unread. Others wait for the model.
 const UNREAD_LIMIT: Duration = if cfg!(test) {
     Duration::from_millis(300)
@@ -55,6 +62,30 @@ const MOST_WAITING: usize = 4;
 
 /// What a friend is told when the time of the loan is over.
 pub(crate) const ENDED: &str = "this loan has ended";
+
+/// What a friend is told while nothing is answered.
+pub(crate) const PAUSED: &str = "the lender has paused this loan";
+pub(crate) const ON_BATTERY: &str = "the lender's computer runs on its battery";
+pub(crate) const RESTS: [&str; 2] = [PAUSED, ON_BATTERY];
+
+/// Why the machine takes no new requests, for all loans at once. What is being
+/// answered goes on.
+#[derive(Default)]
+pub(super) struct Rest {
+    pub(super) paused: AtomicBool,
+    pub(super) on_battery: AtomicBool,
+}
+
+impl Rest {
+    pub(super) fn why(&self) -> Option<&'static str> {
+        if self.paused.load(Ordering::Relaxed) {
+            return Some(PAUSED);
+        }
+        self.on_battery
+            .load(Ordering::Relaxed)
+            .then_some(ON_BATTERY)
+    }
+}
 
 /// In the words of `OpenAI`, which agents know.
 const TOO_LONG: &str = "the request is too long: it exceeds the context window of the lent model";
@@ -78,6 +109,7 @@ pub(super) struct Lent {
     pub(super) used: Arc<Used>,
     /// All friends take turns at the machine's models.
     pub(super) turn: Arc<Semaphore>,
+    pub(super) rest: Arc<Rest>,
 }
 
 /// When the connection ends, whatever is still going on. Not before the model
@@ -164,6 +196,7 @@ impl Service {
             (&Method::GET, "/loan") => {
                 let mut terms = self.lent.terms.clone();
                 terms["today"] = json!(self.lent.used.today());
+                terms["rest"] = json!(self.lent.rest.why());
                 reply(StatusCode::OK, terms.to_string())
             }
             (&Method::GET, "/v1/models") => {
@@ -185,6 +218,10 @@ impl Service {
         end: &Arc<End>,
     ) -> std::result::Result<Response<Body>, Refusal> {
         let busy = |why: &str| (StatusCode::TOO_MANY_REQUESTS, why.to_owned());
+        if let Some(why) = self.lent.rest.why() {
+            skip(request.into_body()).await;
+            return Err(busy(why));
+        }
         if !self.lent.used.has_room() {
             skip(request.into_body()).await;
             return Err(busy(USED_UP));
@@ -203,6 +240,13 @@ impl Service {
         let Ok(Ok(turn)) = turn.await else {
             return Err(busy("the lent model is busy. Try again soon"));
         };
+        // Much can happen while somebody waits.
+        if self.lent.ends <= now() {
+            return Err((StatusCode::FORBIDDEN, ENDED.to_owned()));
+        }
+        if let Some(why) = self.lent.rest.why() {
+            return Err(busy(why));
+        }
         let charge = self
             .lent
             .used
@@ -462,6 +506,7 @@ mod tests {
             terms: json!({}),
             used: used.expect("used"),
             turn: Arc::clone(&turn),
+            rest: Arc::default(),
         };
         let _door = open(listener, lent).expect("open");
         let body = r#"{"model":"kestrel","stream":true,"messages":[]}"#;

@@ -19,6 +19,9 @@ pub enum Error {
         /// What is wrong with it.
         message: String,
     },
+    /// Another one of us works in this folder.
+    #[error("{0}: another daemon already uses this folder")]
+    FolderInUse(PathBuf),
     /// The agent's program is not on this machine.
     #[error("{agent} is not installed: looked for {looked_for}")]
     NotInstalled {
