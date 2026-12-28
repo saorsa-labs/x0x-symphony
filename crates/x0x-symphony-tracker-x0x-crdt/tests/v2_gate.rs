@@ -20,9 +20,9 @@ use x0x_symphony_tracker_x0x_crdt::{
     client::{ClientError, KvKeyEntry, KvValue, StoreCreateOutcome, StoreDetailEntry},
     v2::{
         events::{
-            approval_key, event_key, event_store_topic, APPROVAL_CONTEXT_V2, APPROVAL_KEY_PREFIX,
-            CARD_SELF_KEY, CONSUME_KEY_PREFIX, EVENT_KEY_PREFIX, GENESIS_CONTEXT_V2, GENESIS_KEY,
-            HANDOFF_KEY_PREFIX, TRANSITION_CONTEXT_V2,
+            approval_key, event_key, event_store_topic, slot_store_topic, APPROVAL_CONTEXT_V2,
+            APPROVAL_KEY_PREFIX, CARD_SELF_KEY, CONSUME_KEY_PREFIX, EVENT_KEY_PREFIX,
+            GENESIS_CONTEXT_V2, GENESIS_KEY, HANDOFF_KEY_PREFIX, TRANSITION_CONTEXT_V2,
         },
         fold_v2,
         gate::build_claim_transition,
@@ -30,7 +30,7 @@ use x0x_symphony_tracker_x0x_crdt::{
         ApprovalEventV2, ApprovalVerdictV2, ConsumeEventV2, EventEnvelope, FoldOutput,
         GenesisManifestV2, HandoffEventV2, IssueStatusV2, OwnEventStore, StorePolicyMode,
         TransitionEventV2, TransitionKind, V2ApprovalGate, V2GateConfig, V2GateDecision,
-        V2StoreApi, V2StoreManager, V2_SCHEMA,
+        V2StoreApi, V2StoreError, V2StoreManager, V2_SCHEMA,
     },
 };
 
@@ -123,10 +123,19 @@ impl SigningClient for LocalSigner {
 // In-memory daemon double
 // ---------------------------------------------------------------------------
 
-/// Where the process dies while it appends one signed record.
+/// The two PUTs of an append.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Write {
+    /// The claim of the `author_seq`, in the slot store.
+    Slot,
+    /// The record itself, in the event store.
+    Record,
+}
+
+/// What the process leaves of the PUT during which it dies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CrashPoint {
-    /// Signed, but nothing reached the store.
+    /// Nothing reached the store (yet).
     Unwritten,
     /// Only the first half of the envelope bytes reached the store.
     Torn,
@@ -146,9 +155,13 @@ struct MockDaemon {
     /// Records that become visible only after the first consume (`cs-*`)
     /// write — simulates a partition healing right as we consume.
     staged: Mutex<Vec<(String, String, Vec<u8>)>>,
-    /// The next PUT stops here: it leaves what the crash point says and
+    /// The next PUT of this kind stops here: it leaves what the crash point says and
     /// never returns, so its caller can only be dropped.
-    crash_next_put: Mutex<Option<CrashPoint>>,
+    crash_next_put: Mutex<Option<(Write, CrashPoint)>>,
+    /// The PUT that the crash left unwritten: it is still on its way.
+    late_put: Mutex<Option<(String, String, Vec<u8>)>>,
+    /// The late PUT arrives just before the next one.
+    late_put_lands_next: Mutex<bool>,
     crashed: Notify,
 }
 
@@ -159,6 +172,7 @@ impl MockDaemon {
             kv: Mutex::new(self.kv.lock().await.clone()),
             anchors: Mutex::new(self.anchors.lock().await.clone()),
             local_agent: Mutex::new(self.local_agent.lock().await.clone()),
+            late_put: Mutex::new(self.late_put.lock().await.clone()),
             ..Self::default()
         }
     }
@@ -293,9 +307,27 @@ impl V2StoreApi for MockDaemon {
         value: &[u8],
         _content_type: &str,
     ) -> std::result::Result<(), ClientError> {
-        if let Some(point) = self.crash_next_put.lock().await.take() {
+        if std::mem::take(&mut *self.late_put_lands_next.lock().await) {
+            if let Some((topic, key, value)) = self.late_put.lock().await.take() {
+                self.seed(&topic, &key, value).await;
+            }
+        }
+        let write = if topic.starts_with("symphony2-sl-") {
+            Write::Slot
+        } else {
+            Write::Record
+        };
+        let crash = self
+            .crash_next_put
+            .lock()
+            .await
+            .take_if(|(at, _)| *at == write);
+        if let Some((_, point)) = crash {
             match point {
-                CrashPoint::Unwritten => {}
+                CrashPoint::Unwritten => {
+                    *self.late_put.lock().await =
+                        Some((topic.to_owned(), key.to_owned(), value.to_vec()));
+                }
                 CrashPoint::Torn => {
                     self.seed(topic, key, value[..value.len() / 2].to_vec())
                         .await;
@@ -308,8 +340,11 @@ impl V2StoreApi for MockDaemon {
         {
             let mut kv = self.kv.lock().await;
             let entry = (topic.to_owned(), key.to_owned());
-            if kv.contains_key(&entry) {
-                // Append-only: PUT to an existing key is refused (WP-X).
+            if let Some(existing) = kv.get(&entry) {
+                if existing == value {
+                    return Ok(());
+                }
+                // Append-only: another value for the key is refused (WP-X).
                 return Err(ClientError::Http {
                     status: StatusCode::CONFLICT,
                     body: "append_only: key exists".to_owned(),
@@ -340,6 +375,15 @@ enum OwnRecord {
     Approval,
     Consume,
     Handoff,
+}
+
+impl OwnRecord {
+    const ALL: [Self; 4] = [
+        Self::Transition,
+        Self::Approval,
+        Self::Consume,
+        Self::Handoff,
+    ];
 }
 
 struct GateWorld {
@@ -468,16 +512,91 @@ impl GateWorld {
         fold_v2(&input).map_err(|e| err(e.to_string()))
     }
 
-    /// Append one `record` at the chain link that the persisted state gives.
-    /// `tag` makes the record different from any other of its type.
-    async fn append_at_recovered_link(
+    /// The view that an append starts from.
+    async fn view(&self, own: &OwnEventStore) -> TestResult<FoldOutput> {
+        Ok(self.manager.append_view(own, &self.creator.id).await?)
+    }
+
+    /// A world with one approval and an own claim.
+    async fn claimed(list_uuid: &str) -> TestResult<(Self, OwnEventStore, String)> {
+        let mut world = Self::new(list_uuid, None).await?;
+        let approval = world
+            .publish_approval(ApprovalVerdictV2::Approve, 1_000)
+            .await?;
+        let own = world.setup_own_claim().await?;
+        Ok((world, own, approval))
+    }
+
+    /// A world with an own claim, in which the process died during one
+    /// `write` of an append and was started again.
+    async fn crashed(
+        record: OwnRecord,
+        write: Write,
+        point: CrashPoint,
+    ) -> TestResult<(Self, OwnEventStore, String)> {
+        let (mut world, own, approval) = Self::claimed("gate-crash").await?;
+        world
+            .crash_append(&own, record, &approval, write, point)
+            .await?;
+        let own = world.restart().await?;
+        Ok((world, own, approval))
+    }
+
+    async fn crash_append(
+        &self,
+        own: &OwnEventStore,
+        record: OwnRecord,
+        approval: &str,
+        write: Write,
+        point: CrashPoint,
+    ) -> TestResult {
+        *self.daemon.crash_next_put.lock().await = Some((write, point));
+        tokio::select! {
+            done = self.append(own, record, approval, "other") => {
+                Err(err(format!("{record:?}, {write:?}: the append outlived the crash: {done:?}")))
+            }
+            () = self.daemon.crashed.notified() => Ok(()),
+        }
+    }
+
+    /// The PUT of the dead process arrives. x0xd takes it when its key is
+    /// free or holds the same bytes.
+    async fn land_late_put(&self, accepted: bool) -> TestResult {
+        let (topic, key, value) = self
+            .daemon
+            .late_put
+            .lock()
+            .await
+            .take()
+            .ok_or_else(|| err("no PUT is on its way"))?;
+        let landed = self.daemon.put_kv(&topic, &key, &value, "").await;
+        assert_eq!(landed.is_ok(), accepted, "{key}: {landed:?}");
+        Ok(())
+    }
+
+    /// Append one `record` as an own process would: view first.
+    async fn append(
         &self,
         own: &OwnEventStore,
         record: OwnRecord,
         approval_event_hash: &str,
         tag: &str,
     ) -> TestResult<String> {
-        let out = self.fold().await?;
+        let out = self.view(own).await?;
+        self.append_on(&out, own, record, approval_event_hash, tag)
+            .await
+    }
+
+    /// Append one `record` at the chain link of `out`. `tag` makes the record
+    /// different from any other of its type.
+    async fn append_on(
+        &self,
+        out: &FoldOutput,
+        own: &OwnEventStore,
+        record: OwnRecord,
+        approval_event_hash: &str,
+        tag: &str,
+    ) -> TestResult<String> {
         let IssueStatusV2::Claimed {
             claim_nonce,
             claim_event_hash,
@@ -578,7 +697,7 @@ impl GateWorld {
     }
 
     /// Every `author_seq` in the own store, sorted, from the raw payloads and
-    /// without the fold. A torn record has none.
+    /// without the fold.
     async fn persisted_author_seqs(&self, own: &OwnEventStore) -> TestResult<Vec<u64>> {
         let stream = self
             .manager
@@ -597,9 +716,7 @@ impl GateWorld {
             if !chained {
                 continue;
             }
-            let Ok(envelope) = EventEnvelope::decode(&record.value) else {
-                continue;
-            };
+            let envelope = EventEnvelope::decode(&record.value).map_err(err)?;
             let payload: serde_json::Value =
                 serde_json::from_slice(&envelope.payload_bytes().map_err(err)?)?;
             seqs.push(
@@ -952,51 +1069,32 @@ async fn denial_blocks_and_non_winner_cannot_consume() -> TestResult {
 }
 
 /// F2 (issue #12), the deterministic twin of the live SIGKILL test: the
-/// process dies while it appends, everything in memory is lost, and the next
-/// chain link must come from the persisted store alone. For each record type
-/// and each crash window, no `author_seq` may be in the store twice.
-///
-/// Not covered: a write that is still on its way when the new process reads
-/// the store.
+/// process dies while it appends and everything in memory is lost. Its PUT
+/// may have arrived, may never arrive, or arrives after the new process has
+/// appended. For each record type, each of the two writes of an append and
+/// each of these, no `author_seq` may be in the store twice.
 #[tokio::test]
-async fn crash_during_append_never_reuses_a_persisted_author_seq() -> TestResult {
-    for record in [
-        OwnRecord::Transition,
-        OwnRecord::Approval,
-        OwnRecord::Consume,
-        OwnRecord::Handoff,
-    ] {
-        // (crash window, next author_seq after it, unreadable records left)
-        for (point, next_seq, torn_records) in [
-            (CrashPoint::Unwritten, 2, 0),
-            (CrashPoint::Torn, 2, 1),
-            (CrashPoint::Durable, 3, 0),
+async fn crash_during_append_never_reuses_an_author_seq() -> TestResult {
+    for record in OwnRecord::ALL {
+        // (PUT during which it dies, what that leaves, lands late, next author_seq)
+        for (write, point, lands_late, next_seq) in [
+            (Write::Slot, CrashPoint::Unwritten, false, 2),
+            (Write::Slot, CrashPoint::Unwritten, true, 2),
+            (Write::Slot, CrashPoint::Durable, false, 3),
+            (Write::Record, CrashPoint::Unwritten, false, 3),
+            (Write::Record, CrashPoint::Unwritten, true, 3),
+            (Write::Record, CrashPoint::Durable, false, 3),
         ] {
-            let case = format!("{record:?}, {point:?}");
-            let mut world = GateWorld::new("gate-torn", None).await?;
-            let approval = world
-                .publish_approval(ApprovalVerdictV2::Approve, 1_000)
-                .await?;
-            let own = world.setup_own_claim().await?;
+            let case = format!("{record:?}, {write:?} {point:?}, late: {lands_late}");
+            let (world, own, approval) = GateWorld::crashed(record, write, point).await?;
 
-            *world.daemon.crash_next_put.lock().await = Some(point);
-            tokio::select! {
-                done = world.append_at_recovered_link(&own, record, &approval, "crash") => {
-                    return Err(err(format!("{case}: the append outlived the crash: {done:?}")));
-                }
-                () = world.daemon.crashed.notified() => {}
-            }
-
-            let own = world.restart().await?;
-            let (link_seq, _) = world.fold().await?.next_chain_link(&own.agent_id);
+            let (link_seq, _) = world.view(&own).await?.next_chain_link(&own.agent_id);
             assert_eq!(link_seq, next_seq, "{case}: recovered author_seq");
-
-            world
-                .append_at_recovered_link(&own, record, &approval, "retry")
-                .await?;
-            let last = world
-                .append_at_recovered_link(&own, record, &approval, "next")
-                .await?;
+            world.append(&own, record, &approval, "retry").await?;
+            if lands_late {
+                world.land_late_put(write == Write::Record).await?;
+            }
+            let last = world.append(&own, record, &approval, "next").await?;
 
             let expected: Vec<u64> = (1..=next_seq + 1).collect();
             assert_eq!(
@@ -1006,12 +1104,8 @@ async fn crash_during_append_never_reuses_a_persisted_author_seq() -> TestResult
             );
             let out = world.fold().await?;
             assert!(out.forks.is_empty(), "{case}: {:?}", out.forks);
-            assert_eq!(
-                out.rejections.len(),
-                torn_records,
-                "{case}: {:?}",
-                out.rejections
-            );
+            assert!(out.held_back.is_empty(), "{case}: {:?}", out.held_back);
+            assert!(out.rejections.is_empty(), "{case}: {:?}", out.rejections);
             assert_eq!(
                 out.next_chain_link(&own.agent_id),
                 (next_seq + 2, last),
@@ -1019,5 +1113,191 @@ async fn crash_during_append_never_reuses_a_persisted_author_seq() -> TestResult
             );
         }
     }
+    Ok(())
+}
+
+/// The late PUT arrives between this append's look at the slot and its PUT.
+#[tokio::test]
+async fn a_slot_that_is_taken_at_the_last_moment_is_taken() -> TestResult {
+    for record in OwnRecord::ALL {
+        let (world, own, approval) =
+            GateWorld::crashed(record, Write::Slot, CrashPoint::Unwritten).await?;
+        *world.daemon.late_put_lands_next.lock().await = true;
+        let lost = world.append(&own, record, &approval, "mine").await;
+        assert!(
+            matches!(
+                lost.as_ref().err().and_then(|e| e.downcast_ref()),
+                Some(V2StoreError::SeqTaken { author_seq: 2, .. })
+            ),
+            "{record:?}: {lost:?}"
+        );
+        world.append(&own, record, &approval, "mine").await?;
+        assert_eq!(world.persisted_author_seqs(&own).await?, [1, 2, 3]);
+        assert!(world.fold().await?.held_back.is_empty(), "{record:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_gate_first_finishes_an_append_that_was_cut_short() -> TestResult {
+    let (world, own, approval) =
+        GateWorld::crashed(OwnRecord::Transition, Write::Record, CrashPoint::Unwritten).await?;
+    let decision = V2ApprovalGate::new(&world.manager, GateWorld::gate_config())
+        .evaluate_and_consume(&own, &world.creator.id, &world.issue_id, 1_100, "seed")
+        .await?;
+    assert!(
+        matches!(&decision, V2GateDecision::Proceed { approval_event_hash, .. }
+            if *approval_event_hash == approval),
+        "{decision:?}"
+    );
+    assert_eq!(world.persisted_author_seqs(&own).await?, [1, 2, 3]);
+    Ok(())
+}
+
+/// x0xd never stores half a value. If it is there all the same, the number
+/// cannot be given out again, so the append says so and writes nothing.
+#[tokio::test]
+async fn half_a_record_stops_the_chain_loudly() -> TestResult {
+    for record in OwnRecord::ALL {
+        for write in [Write::Slot, Write::Record] {
+            let case = format!("{record:?}, {write:?}");
+            let (world, own, approval) =
+                GateWorld::crashed(record, write, CrashPoint::Torn).await?;
+            let before = world.daemon.kv.lock().await.clone();
+            for _attempt in 0..2 {
+                let refused = world.append(&own, record, &approval, "retry").await;
+                assert!(refused.is_err(), "{case}: {refused:?}");
+            }
+            assert_eq!(*world.daemon.kv.lock().await, before, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// The other append gets the number after this one has read the list. This one
+/// is told so, whatever state the other is in, and works after a new read.
+#[tokio::test]
+async fn an_append_that_loses_its_number_says_so_and_finishes_the_other() -> TestResult {
+    for record in OwnRecord::ALL {
+        for other_finished in [false, true] {
+            let case = format!("{record:?}, other finished: {other_finished}");
+            let (world, own, approval) = GateWorld::claimed("gate-lost").await?;
+            let view = world.view(&own).await?;
+            if other_finished {
+                world.append(&own, record, &approval, "other").await?;
+            } else {
+                world
+                    .crash_append(
+                        &own,
+                        record,
+                        &approval,
+                        Write::Record,
+                        CrashPoint::Unwritten,
+                    )
+                    .await?;
+            }
+
+            // Another record, and the very same one: both are too late. Two
+            // processes must never both act on one consume.
+            for tag in ["mine", "other"] {
+                let lost = world.append_on(&view, &own, record, &approval, tag).await;
+                let taken = lost.as_ref().err().and_then(|e| e.downcast_ref());
+                assert!(
+                    matches!(taken, Some(V2StoreError::SeqTaken { author_seq: 2, .. })),
+                    "{case}, {tag}: {lost:?}"
+                );
+                assert!(taken.is_some_and(V2StoreError::is_unavailable), "{case}");
+                assert_eq!(world.persisted_author_seqs(&own).await?, [1, 2], "{case}");
+            }
+
+            world.append(&own, record, &approval, "mine").await?;
+            assert_eq!(
+                world.persisted_author_seqs(&own).await?,
+                [1, 2, 3],
+                "{case}"
+            );
+            assert!(world.fold().await?.held_back.is_empty(), "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// Records from before the slot store have no slot. When one of them is not
+/// admitted, an append after it would never be admitted either.
+#[tokio::test]
+async fn an_append_after_an_own_record_that_is_not_admitted_is_refused() -> TestResult {
+    // (author_seq, lamport above the last one, roster epoch) of the old records:
+    // a fork, a gap, a lamport too high, an epoch that has not arrived yet
+    for old in [
+        [(2, 1, 0), (2, 2, 0)].as_slice(),
+        &[(3, 1, 0)],
+        &[(2, 1_000, 0)],
+        &[(2, 1, 1)],
+    ] {
+        let (world, own, approval) = GateWorld::claimed("gate-held").await?;
+        let view = world.view(&own).await?;
+        for (author_seq, ahead, roster_epoch) in old {
+            let event = TransitionEventV2 {
+                schema: V2_SCHEMA,
+                list_uuid: world.list_uuid.clone(),
+                genesis_manifest_hash: world.genesis_hash.clone(),
+                roster_epoch: *roster_epoch,
+                issue_id: "old".to_owned(),
+                actor: own.agent_id.clone(),
+                lamport: view.max_admitted_lamport + ahead,
+                author_seq: *author_seq,
+                prev_own_event_hash: view.next_chain_link(&own.agent_id).1,
+                kind: TransitionKind::open("old", "old"),
+            };
+            let payload = event.to_signed_bytes().map_err(err)?;
+            let envelope = world.me.sign_envelope(TRANSITION_CONTEXT_V2, &payload)?;
+            let key = event_key("old", &sha256_hex(&payload));
+            world
+                .daemon
+                .seed(&own.topic, &key, envelope.encode().map_err(err)?)
+                .await;
+        }
+        let before = world.daemon.kv.lock().await.clone();
+        let refused = world
+            .append(&own, OwnRecord::Transition, &approval, "after")
+            .await;
+        let reason = refused.as_ref().err().and_then(|e| e.downcast_ref());
+        let first = old[0].0;
+        assert!(
+            matches!(reason, Some(V2StoreError::NotAdmitted { author_seq, .. }) if *author_seq == first),
+            "{old:?}: {refused:?}"
+        );
+        assert_eq!(*world.daemon.kv.lock().await, before, "{old:?}");
+    }
+    Ok(())
+}
+
+/// The slot store is only worth something if x0xd says that it is ours.
+#[tokio::test]
+async fn a_slot_store_of_somebody_else_is_refused() -> TestResult {
+    let world = GateWorld::new("gate-slots", None).await?;
+    let slots = slot_store_topic(&world.list_uuid, &world.me.id);
+    world.daemon.anchor(&slots, &world.creator.id).await;
+    let refused = world.manager.ensure_own_store(&world.list_uuid).await;
+    assert!(
+        matches!(&refused, Err(V2StoreError::AnchorMismatch { topic, .. }) if *topic == slots),
+        "{refused:?}"
+    );
+    Ok(())
+}
+
+/// A record of an author who is not on the roster is never admitted. It must
+/// not take a number, which would be missing if the author came back.
+#[tokio::test]
+async fn an_author_off_the_roster_takes_no_number() -> TestResult {
+    let mut world = GateWorld::new("gate-off", None).await?;
+    world.me = Arc::new(Author::generate()?);
+    world.daemon.set_local_agent(&world.me.id).await;
+    let own = world.restart().await?;
+    let refused = world.manager.append_view(&own, &world.creator.id).await;
+    assert!(
+        matches!(&refused, Err(V2StoreError::Invalid(why)) if why.contains("roster")),
+        "{refused:?}"
+    );
     Ok(())
 }

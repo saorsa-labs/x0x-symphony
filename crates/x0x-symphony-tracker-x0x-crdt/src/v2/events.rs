@@ -83,6 +83,21 @@ pub fn event_store_topic(list_uuid: &str, agent_id_hex: &str) -> String {
     format!("symphony2-ev-{list_uuid}-{agent_id_hex}")
 }
 
+/// Return the topic of the author's private slot store for
+/// `(list_uuid, agent_id)`: one key per `author_seq`, claimed before the
+/// record with that number is written. No peer joins or reads it.
+#[must_use]
+pub fn slot_store_topic(list_uuid: &str, agent_id_hex: &str) -> String {
+    format!("symphony2-sl-{list_uuid}-{agent_id_hex}")
+}
+
+/// Return the KV key that claims `author_seq` in the slot store. It names the
+/// genesis, because each genesis has its own chain.
+#[must_use]
+pub fn slot_key(genesis_manifest_hash: &str, author_seq: u64) -> String {
+    format!("slot-{genesis_manifest_hash}-{author_seq:020}")
+}
+
 /// Return the per-author heartbeat-store topic for `(list_uuid, agent_id)`.
 ///
 /// Heartbeats are v1-style mutable keys and therefore **cannot** live in the
@@ -553,6 +568,23 @@ impl TransitionEventV2 {
     /// Returns a serialization error message (unreachable for plain data).
     pub fn to_signed_bytes(&self) -> Result<Vec<u8>, String> {
         serde_json::to_vec(self).map_err(|e| format!("transition encode failed: {e}"))
+    }
+}
+
+/// The fields that every chained record type has.
+#[derive(Deserialize)]
+pub(super) struct ChainedHead {
+    pub(super) list_uuid: String,
+    pub(super) genesis_manifest_hash: String,
+    pub(super) roster_epoch: u64,
+    pub(super) issue_id: String,
+    pub(super) actor: String,
+    pub(super) author_seq: u64,
+}
+
+impl ChainedHead {
+    pub(super) fn decode(payload: &[u8]) -> Result<Self, String> {
+        serde_json::from_slice(payload).map_err(|e| format!("chained record decode failed: {e}"))
     }
 }
 

@@ -45,6 +45,7 @@ use std::{
     time::Duration,
 };
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use x0x_symphony_core::{
     content_hash, sha256_hex, AgentId, ApprovalConsumed, ApprovalEvent, ApprovalVerdict, IssueId,
     SignatureEnvelope, Tracker,
@@ -55,8 +56,9 @@ use x0x_symphony_tracker_x0x_crdt::{
     v2::{
         build_claim_transition,
         events::{
-            event_store_topic, ApprovalEventV2, ApprovalPayloadV2, ApprovalVerdictV2,
-            RequeueJustification, TransitionEventV2, TransitionKind, V2_SCHEMA,
+            event_key, event_store_topic, ApprovalEventV2, ApprovalPayloadV2, ApprovalVerdictV2,
+            EventEnvelope, RequeueJustification, TransitionEventV2, TransitionKind,
+            TRANSITION_CONTEXT_V2, V2_SCHEMA,
         },
         fold_v2, BlockReason, ConsumeEventV2, FoldInput, FoldOutput, IssueStatusV2, OwnEventStore,
         RejectionPhase, StorePolicyMode, V2ListRef, V2StoreApi, V2StoreError, V2StoreManager,
@@ -1142,28 +1144,60 @@ async fn two_daemon_partition_heals_to_single_winner_and_fork_evidence() -> Test
          single winner {winner} = hash {winner_hash}; loser {loser_key} present-and-rejected"
     );
 
-    // Equivocation: B signs two DIFFERENT events at one author_seq. B
-    // writes both to its own durable store; the union fold (real bytes,
+    // Equivocation: B signs two DIFFERENT events at one author_seq. The
+    // store manager refuses the second, so B writes it to its own durable
+    // store directly, as a dishonest author would. The union fold (real bytes,
     // order-independent) surfaces fork evidence — the property every
     // replica computes once it holds B's stream.
     let (seq, prev) = out.next_chain_link(&pair.ctx_b.agent);
-    for nonce in ["fork-one", "fork-two"] {
-        let ev = TransitionEventV2 {
-            schema: V2_SCHEMA,
-            list_uuid: pair.list_uuid.clone(),
-            genesis_manifest_hash: out.genesis_hash.clone(),
-            roster_epoch: out.latest_roster_epoch,
-            issue_id: issue_id.to_owned(),
-            actor: pair.ctx_b.agent.clone(),
-            lamport: out.max_admitted_lamport + 1,
-            author_seq: seq,
-            prev_own_event_hash: prev.clone(),
-            kind: TransitionKind::Claim {
-                claim_nonce: nonce.to_owned(),
-            },
-        };
-        pair.manager_b.append_transition(&pair.own_b, &ev).await?;
-    }
+    let claim_with = |nonce: &str| TransitionEventV2 {
+        schema: V2_SCHEMA,
+        list_uuid: pair.list_uuid.clone(),
+        genesis_manifest_hash: out.genesis_hash.clone(),
+        roster_epoch: out.latest_roster_epoch,
+        issue_id: issue_id.to_owned(),
+        actor: pair.ctx_b.agent.clone(),
+        lamport: out.max_admitted_lamport + 1,
+        author_seq: seq,
+        prev_own_event_hash: prev.clone(),
+        kind: TransitionKind::Claim {
+            claim_nonce: nonce.to_owned(),
+        },
+    };
+    pair.manager_b
+        .append_transition(&pair.own_b, &claim_with("fork-one"))
+        .await?;
+    let second = claim_with("fork-two");
+    let refused = pair.manager_b.append_transition(&pair.own_b, &second).await;
+    assert!(
+        matches!(refused, Err(V2StoreError::SeqTaken { author_seq, .. }) if author_seq == seq),
+        "{refused:?}"
+    );
+    let payload = second.to_signed_bytes().map_err(err)?;
+    let signed = pair
+        .ctx_b
+        .signer
+        .sign(TRANSITION_CONTEXT_V2, &payload)
+        .await?;
+    let forged = EventEnvelope {
+        schema: V2_SCHEMA,
+        context: signed.context,
+        algorithm: signed.algorithm,
+        payload_b64: BASE64.encode(&payload),
+        public_key_b64: signed.public_key_b64,
+        signature_b64: signed.signature_b64,
+        signer_agent_id: signed.agent_id,
+    };
+    let key = event_key(issue_id, &sha256_hex(&payload));
+    let bytes = forged.encode().map_err(err)?;
+    V2StoreApi::put_kv(
+        &*pair.ctx_b.api,
+        &pair.own_b.topic,
+        &key,
+        &bytes,
+        "application/json",
+    )
+    .await?;
     let stream_a = pair
         .manager_a
         .read_author_stream(&pair.list_uuid, &pair.ctx_a.agent)

@@ -32,12 +32,13 @@ use x0x_symphony_signing::{SigningClient, SigningError};
 
 use super::events::{
     approval_key, consume_key, event_key, event_store_topic, handoff_key, heartbeat_store_topic,
-    ApprovalEventV2, ConsumeEventV2, EventEnvelope, GenesisManifestV2, GenesisPolicy,
-    HandoffEventV2, RosterEventV2, TransitionEventV2, APPROVAL_CONTEXT_V2, BOOTSTRAP_CONTEXT_V2,
-    CARD_SELF_KEY, CONSUME_CONTEXT_V2, GENESIS_CONTEXT_V2, GENESIS_KEY, HANDOFF_CONTEXT_V2,
-    ROSTER_CONTEXT_V2, TRANSITION_CONTEXT_V2, V2_SCHEMA,
+    slot_key, slot_store_topic, ApprovalEventV2, ChainedHead, ConsumeEventV2, EventEnvelope,
+    GenesisManifestV2, GenesisPolicy, HandoffEventV2, RosterEventV2, TransitionEventV2,
+    APPROVAL_CONTEXT_V2, BOOTSTRAP_CONTEXT_V2, CARD_SELF_KEY, CONSUME_CONTEXT_V2,
+    GENESIS_CONTEXT_V2, GENESIS_KEY, HANDOFF_CONTEXT_V2, ROSTER_CONTEXT_V2, TRANSITION_CONTEXT_V2,
+    V2_SCHEMA,
 };
-use super::fold::{AuthorStream, FoldInput, FoldLimits, StoreRecord};
+use super::fold::{fold_v2, AuthorStream, FoldInput, FoldLimits, FoldOutput, StoreRecord};
 use super::identity::decode_b64;
 use crate::client::{
     ClientError, KvKeyEntry, KvValue, StoreCreateOutcome, StoreDetailEntry, X0xdApi, X0xdClient,
@@ -221,6 +222,41 @@ pub enum V2StoreError {
         key: String,
     },
 
+    /// The record's `author_seq` belongs to another record of this author,
+    /// which is in its place now. Nothing else was written: read again.
+    #[error("author_seq {author_seq} in {topic} was taken by another append; read again")]
+    SeqTaken {
+        /// Event-store topic.
+        topic: String,
+        /// The number that both wanted.
+        author_seq: u64,
+    },
+
+    /// The record has its `author_seq`, but writing it failed. It counts as
+    /// soon as the next read or append has finished it.
+    #[error("the record with author_seq {author_seq} in {topic} is not written yet: {source}")]
+    Unfinished {
+        /// Event-store topic.
+        topic: String,
+        /// The number of the record.
+        author_seq: u64,
+        /// Why the write failed.
+        source: Box<Self>,
+    },
+
+    /// A valid record of the local author is in its store, but the fold does
+    /// not admit it, so the chain cannot go on.
+    #[error(
+        "the record with author_seq {author_seq} in {topic} is not admitted by the fold; \
+         refusing to append after it"
+    )]
+    NotAdmitted {
+        /// Event-store topic.
+        topic: String,
+        /// Lowest number that is held back.
+        author_seq: u64,
+    },
+
     /// The local signer's identity did not match expectations.
     #[error("signer identity mismatch: {0}")]
     SignerMismatch(String),
@@ -253,14 +289,15 @@ pub enum V2StoreError {
 }
 
 impl V2StoreError {
-    /// Whether the same request may succeed later without anything else changing.
+    /// Whether a new try, from a new read, may succeed without anything else
+    /// changing. The failed one may have worked all the same.
     #[must_use]
     pub fn is_unavailable(&self) -> bool {
         match self {
             Self::Client(source) => source.is_unavailable(),
             Self::Signing(source) => source.is_unavailable(),
             // After a restart x0xd answers before it has restored its stores.
-            Self::NotFound { .. } => true,
+            Self::NotFound { .. } | Self::SeqTaken { .. } | Self::Unfinished { .. } => true,
             _ => false,
         }
     }
@@ -279,6 +316,39 @@ pub struct OwnEventStore {
     pub topic: String,
     /// Policy the store was created/verified with.
     pub policy: StorePolicyMode,
+}
+
+impl OwnEventStore {
+    /// The next link in `out` is taken by a record that does not join the chain.
+    pub(super) fn next_not_admitted(&self, out: &FoldOutput) -> V2StoreError {
+        V2StoreError::NotAdmitted {
+            topic: self.topic.clone(),
+            author_seq: out.next_chain_link(&self.agent_id).0,
+        }
+    }
+}
+
+/// How often a view for an append is read again because the next chain link
+/// was taken. One pass finishes one append.
+pub(super) const MAX_APPEND_PASSES: usize = 8;
+
+/// The content-addressed key of a chained record signed under `context`.
+fn chained_key(context: &str, issue_id: &str, hash: &str) -> std::result::Result<String, String> {
+    match context {
+        TRANSITION_CONTEXT_V2 => Ok(event_key(issue_id, hash)),
+        APPROVAL_CONTEXT_V2 => Ok(approval_key(issue_id, hash)),
+        CONSUME_CONTEXT_V2 => Ok(consume_key(issue_id, hash)),
+        HANDOFF_CONTEXT_V2 => Ok(handoff_key(issue_id, hash)),
+        other => Err(format!("{other} is not the context of a chained record")),
+    }
+}
+
+/// The event-store key of the record that a slot holds.
+fn record_key(held: &[u8]) -> std::result::Result<String, String> {
+    let envelope = EventEnvelope::decode(held)?;
+    let payload = envelope.payload_bytes()?;
+    let issue_id = ChainedHead::decode(&payload)?.issue_id;
+    chained_key(&envelope.context, &issue_id, &sha256_hex(&payload))
 }
 
 /// Per-author store manager: creates the local author's store, joins roster
@@ -371,8 +441,41 @@ impl V2StoreManager {
         Ok(())
     }
 
+    /// Create one of the local author's own stores, or reuse it, and verify
+    /// what the daemon reports about it.
+    async fn open_own_topic(&self, topic: &str, agent_id: &str) -> Result<()> {
+        // Create the store with the mandated policy (WP-X REST contract:
+        // `"policy": "append_only"`). Older daemons silently ignore unknown
+        // JSON fields, so the response policy is re-checked below — silence
+        // is not acceptance.
+        let requested_policy = match self.mode {
+            StorePolicyMode::AppendOnly => Some("append_only"),
+            StorePolicyMode::SignedFallback => None,
+        };
+        let outcome = self
+            .api
+            .create_kv_store_with_policy(topic, topic, requested_policy)
+            .await;
+        match outcome {
+            Ok(StoreCreateOutcome { .. }) => {}
+            // Already exists (created by an earlier run or an older daemon) —
+            // proceed to the policy verification below, which applies to the
+            // reused store exactly as it does to a fresh one.
+            Err(ClientError::Http { status, .. }) if status == StatusCode::CONFLICT => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        // Verify the DAEMON-REPORTED anchor on EVERY open, not just
+        // creation: the reported owner must be this signer, and (in
+        // append-only mode) a store created earlier as mutable `signed` —
+        // or by an older daemon that silently ignored the policy field —
+        // must never masquerade as append-only. Silence is not acceptance.
+        self.verify_store_anchor(topic, agent_id).await
+    }
+
     /// Ensure the local author's event store exists for `list_uuid`, with the
-    /// configured policy, and that `card-self` is published.
+    /// configured policy, that `card-self` is published, and that the private
+    /// slot store exists.
     ///
     /// # Errors
     ///
@@ -398,33 +501,9 @@ impl V2StoreManager {
         }
         let topic = event_store_topic(list_uuid, &sign.agent_id);
 
-        // Create the store with the mandated policy (WP-X REST contract:
-        // `"policy": "append_only"`). Older daemons silently ignore unknown
-        // JSON fields, so the response policy is re-checked below — silence
-        // is not acceptance.
-        let requested_policy = match self.mode {
-            StorePolicyMode::AppendOnly => Some("append_only"),
-            StorePolicyMode::SignedFallback => None,
-        };
-        let outcome = self
-            .api
-            .create_kv_store_with_policy(&topic, &topic, requested_policy)
-            .await;
-        match outcome {
-            Ok(StoreCreateOutcome { .. }) => {}
-            // Already exists (created by an earlier run or an older daemon) —
-            // proceed to the policy verification below, which applies to the
-            // reused store exactly as it does to a fresh one.
-            Err(ClientError::Http { status, .. }) if status == StatusCode::CONFLICT => {}
-            Err(e) => return Err(e.into()),
-        }
-
-        // Verify the DAEMON-REPORTED anchor on EVERY open, not just
-        // creation: the reported owner must be this signer, and (in
-        // append-only mode) a store created earlier as mutable `signed` —
-        // or by an older daemon that silently ignored the policy field —
-        // must never masquerade as append-only. Silence is not acceptance.
-        self.verify_store_anchor(&topic, &sign.agent_id).await?;
+        self.open_own_topic(&topic, &sign.agent_id).await?;
+        self.open_own_topic(&slot_store_topic(list_uuid, &sign.agent_id), &sign.agent_id)
+            .await?;
         if self.mode == StorePolicyMode::SignedFallback {
             tracing::warn!(
                 topic = %topic,
@@ -526,10 +605,9 @@ impl V2StoreManager {
         })
     }
 
-    /// Write an envelope to `key`, tolerating an identical existing record
+    /// Write an encoded envelope to `key`, tolerating an identical existing record
     /// (idempotent retry) but refusing divergent overwrite.
-    async fn put_once(&self, topic: &str, key: &str, envelope: &EventEnvelope) -> Result<()> {
-        let bytes = envelope.encode().map_err(V2StoreError::Invalid)?;
+    async fn put_once(&self, topic: &str, key: &str, bytes: &[u8]) -> Result<()> {
         if let Some(KvValue { value, .. }) = self.api.get_kv(topic, key).await? {
             if value == bytes {
                 return Ok(());
@@ -541,12 +619,11 @@ impl V2StoreManager {
         }
         match self
             .api
-            .put_kv(topic, key, &bytes, V2_ENVELOPE_CONTENT_TYPE)
+            .put_kv(topic, key, bytes, V2_ENVELOPE_CONTENT_TYPE)
             .await
         {
             Ok(()) => Ok(()),
-            // AppendOnly PUT-to-existing → 409 (WP-X contract): treat a
-            // losing race against our own identical retry as conflict.
+            // Other bytes got there first. x0xd accepts identical ones.
             Err(ClientError::Http { status, .. }) if status == StatusCode::CONFLICT => {
                 Err(V2StoreError::ImmutableConflict {
                     topic: topic.to_owned(),
@@ -586,7 +663,8 @@ impl V2StoreManager {
         let envelope = self
             .sign_envelope(own, GENESIS_CONTEXT_V2, &payload)
             .await?;
-        self.put_once(&own.topic, GENESIS_KEY, &envelope).await?;
+        let bytes = envelope.encode().map_err(V2StoreError::Invalid)?;
+        self.put_once(&own.topic, GENESIS_KEY, &bytes).await?;
         Ok((manifest, hash))
     }
 
@@ -619,7 +697,8 @@ impl V2StoreManager {
         let hash = sha256_hex(&payload);
         let envelope = self.sign_envelope(own, ROSTER_CONTEXT_V2, &payload).await?;
         let key = super::events::roster_key(roster_epoch, &hash);
-        self.put_once(&own.topic, &key, &envelope).await?;
+        let bytes = envelope.encode().map_err(V2StoreError::Invalid)?;
+        self.put_once(&own.topic, &key, &bytes).await?;
         Ok(hash)
     }
 
@@ -627,39 +706,22 @@ impl V2StoreManager {
     /// its content-addressed key `ev-<issue-id>-<event-hash>`. Returns the
     /// event's payload hash.
     ///
-    /// The caller supplies the complete [`TransitionEventV2`] (lamport,
-    /// `author_seq`, `prev_own_event_hash` come from the caller's last fold
-    /// view — the manager is deliberately mechanical).
+    /// The caller supplies the complete [`TransitionEventV2`]; lamport,
+    /// `author_seq` and `prev_own_event_hash` come from
+    /// [`Self::append_view`].
     ///
     /// # Errors
     ///
     /// Returns [`V2StoreError::Invalid`] when the event does not name this
-    /// store's author/list, plus signing/client errors.
+    /// store's author/list, [`V2StoreError::SeqTaken`] when its `author_seq`
+    /// went to another record, plus signing/client errors.
     pub async fn append_transition(
         &self,
         own: &OwnEventStore,
         event: &TransitionEventV2,
     ) -> Result<String> {
-        if event.actor != own.agent_id {
-            return Err(V2StoreError::Invalid(format!(
-                "event actor {} is not the local author {}",
-                event.actor, own.agent_id
-            )));
-        }
-        if event.list_uuid != own.list_uuid {
-            return Err(V2StoreError::Invalid(format!(
-                "event names list {} but this store serves {}",
-                event.list_uuid, own.list_uuid
-            )));
-        }
-        let payload = event.to_signed_bytes().map_err(V2StoreError::Invalid)?;
-        let hash = sha256_hex(&payload);
-        let envelope = self
-            .sign_envelope(own, TRANSITION_CONTEXT_V2, &payload)
-            .await?;
-        let key = event_key(&event.issue_id, &hash);
-        self.put_once(&own.topic, &key, &envelope).await?;
-        Ok(hash)
+        self.append_chained(own, TRANSITION_CONTEXT_V2, event.to_signed_bytes())
+            .await
     }
 
     /// Sign and append a WP-B dispatch approval to the local author's store
@@ -667,33 +729,14 @@ impl V2StoreManager {
     ///
     /// # Errors
     ///
-    /// Returns [`V2StoreError::Invalid`] when the event does not name this
-    /// store's author/list, plus signing/client errors.
+    /// See [`Self::append_transition`].
     pub async fn append_approval(
         &self,
         own: &OwnEventStore,
         event: &ApprovalEventV2,
     ) -> Result<String> {
-        if event.actor != own.agent_id {
-            return Err(V2StoreError::Invalid(format!(
-                "approval actor {} is not the local author {}",
-                event.actor, own.agent_id
-            )));
-        }
-        if event.list_uuid != own.list_uuid {
-            return Err(V2StoreError::Invalid(format!(
-                "approval names list {} but this store serves {}",
-                event.list_uuid, own.list_uuid
-            )));
-        }
-        let payload = event.to_signed_bytes().map_err(V2StoreError::Invalid)?;
-        let hash = sha256_hex(&payload);
-        let envelope = self
-            .sign_envelope(own, APPROVAL_CONTEXT_V2, &payload)
-            .await?;
-        let key = approval_key(&event.issue_id, &hash);
-        self.put_once(&own.topic, &key, &envelope).await?;
-        Ok(hash)
+        self.append_chained(own, APPROVAL_CONTEXT_V2, event.to_signed_bytes())
+            .await
     }
 
     /// Sign and append a WP-B consume to the local author's store at
@@ -704,33 +747,14 @@ impl V2StoreManager {
     ///
     /// # Errors
     ///
-    /// Returns [`V2StoreError::Invalid`] when the event does not name this
-    /// store's author/list, plus signing/client errors.
+    /// See [`Self::append_transition`].
     pub async fn append_consume(
         &self,
         own: &OwnEventStore,
         event: &ConsumeEventV2,
     ) -> Result<String> {
-        if event.actor != own.agent_id {
-            return Err(V2StoreError::Invalid(format!(
-                "consume actor {} is not the local author {}",
-                event.actor, own.agent_id
-            )));
-        }
-        if event.list_uuid != own.list_uuid {
-            return Err(V2StoreError::Invalid(format!(
-                "consume names list {} but this store serves {}",
-                event.list_uuid, own.list_uuid
-            )));
-        }
-        let payload = event.to_signed_bytes().map_err(V2StoreError::Invalid)?;
-        let hash = sha256_hex(&payload);
-        let envelope = self
-            .sign_envelope(own, CONSUME_CONTEXT_V2, &payload)
-            .await?;
-        let key = consume_key(&event.issue_id, &hash);
-        self.put_once(&own.topic, &key, &envelope).await?;
-        Ok(hash)
+        self.append_chained(own, CONSUME_CONTEXT_V2, event.to_signed_bytes())
+            .await
     }
 
     /// Sign an [`super::events::ApprovalPayloadV2`]-shaped payload under
@@ -753,33 +777,159 @@ impl V2StoreManager {
     ///
     /// # Errors
     ///
-    /// Returns [`V2StoreError::Invalid`] when the event does not name this
-    /// store's author/list, plus signing/client errors.
+    /// See [`Self::append_transition`].
     pub async fn append_handoff(
         &self,
         own: &OwnEventStore,
         event: &HandoffEventV2,
     ) -> Result<String> {
-        if event.actor != own.agent_id {
+        self.append_chained(own, HANDOFF_CONTEXT_V2, event.to_signed_bytes())
+            .await
+    }
+
+    /// Claim the record's `author_seq` in the slot store, then write the
+    /// record. The slot holds the whole signed record, so whoever finds it
+    /// there without its record can finish the append.
+    ///
+    /// A PUT can still be on its way when its writer has died or given up. It
+    /// cannot give a number out twice: a late slot PUT meets the slot that is
+    /// there, and a late record PUT carries the bytes that its slot holds.
+    async fn append_chained(
+        &self,
+        own: &OwnEventStore,
+        context: &str,
+        payload: std::result::Result<Vec<u8>, String>,
+    ) -> Result<String> {
+        let payload = payload.map_err(V2StoreError::Invalid)?;
+        let record = ChainedHead::decode(&payload).map_err(V2StoreError::Invalid)?;
+        if record.actor != own.agent_id {
             return Err(V2StoreError::Invalid(format!(
-                "handoff actor {} is not the local author {}",
-                event.actor, own.agent_id
+                "record actor {} is not the local author {}",
+                record.actor, own.agent_id
             )));
         }
-        if event.list_uuid != own.list_uuid {
+        if record.list_uuid != own.list_uuid {
             return Err(V2StoreError::Invalid(format!(
-                "handoff names list {} but this store serves {}",
-                event.list_uuid, own.list_uuid
+                "record names list {} but this store serves {}",
+                record.list_uuid, own.list_uuid
             )));
         }
-        let payload = event.to_signed_bytes().map_err(V2StoreError::Invalid)?;
         let hash = sha256_hex(&payload);
-        let envelope = self
-            .sign_envelope(own, HANDOFF_CONTEXT_V2, &payload)
-            .await?;
-        let key = handoff_key(&event.issue_id, &hash);
-        self.put_once(&own.topic, &key, &envelope).await?;
+        let envelope = self.sign_envelope(own, context, &payload).await?;
+        let bytes = envelope.encode().map_err(V2StoreError::Invalid)?;
+        let slot = slot_key(&record.genesis_manifest_hash, record.author_seq);
+        if let Some(taken) = self.claim_slot(own, &slot, &bytes).await? {
+            self.finish_append(own, &slot, &taken).await?;
+            return Err(V2StoreError::SeqTaken {
+                topic: own.topic.clone(),
+                author_seq: record.author_seq,
+            });
+        }
+        let key = chained_key(context, &record.issue_id, &hash).map_err(V2StoreError::Invalid)?;
+        self.put_once(&own.topic, &key, &bytes)
+            .await
+            .map_err(|source| V2StoreError::Unfinished {
+                topic: own.topic.clone(),
+                author_seq: record.author_seq,
+                source: Box::new(source),
+            })?;
         Ok(hash)
+    }
+
+    /// Put `bytes` in `slot`. Returns what the slot holds when that is
+    /// another record. A slot that was already there is never ours, not even
+    /// with the same content: two processes may be about to act on one record.
+    async fn claim_slot(
+        &self,
+        own: &OwnEventStore,
+        slot: &str,
+        bytes: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        let topic = slot_store_topic(&own.list_uuid, &own.agent_id);
+        if let Some(held) = self.api.get_kv(&topic, slot).await? {
+            return Ok(Some(held.value));
+        }
+        match self
+            .api
+            .put_kv(&topic, slot, bytes, V2_ENVELOPE_CONTENT_TYPE)
+            .await
+        {
+            Err(ClientError::Http { status, .. }) if status == StatusCode::CONFLICT => {}
+            other => other?,
+        }
+        // What is there now decides. Equal bytes are ours: x0xd's signatures
+        // are random, so no two are the same. This also covers the interim
+        // `signed` mode, where a PUT overwrites; a later one still can.
+        match self.api.get_kv(&topic, slot).await? {
+            Some(held) if held.value == bytes => Ok(None),
+            Some(held) => Ok(Some(held.value)),
+            None => Err(V2StoreError::NotFound { topic }),
+        }
+    }
+
+    /// Write the record that a slot holds to its place, if it is not there.
+    async fn finish_append(&self, own: &OwnEventStore, slot: &str, held: &[u8]) -> Result<()> {
+        let key = record_key(held)
+            .map_err(|e| V2StoreError::Invalid(format!("{slot} in the slot store: {e}")))?;
+        // The very bytes, so that the first writer's late PUT is the same one.
+        self.put_once(&own.topic, &key, held).await
+    }
+
+    /// Read and fold the list for an append: finishes an append that was cut
+    /// short and folds again, so that the next chain link is free.
+    ///
+    /// # Errors
+    ///
+    /// Returns read errors, [`V2StoreError::Refused`] when the fold refuses
+    /// the list, [`V2StoreError::NotAdmitted`] when a record of this author is
+    /// in the store but not in the chain, and [`V2StoreError::Invalid`] when
+    /// the author is not on the current roster.
+    pub async fn append_view(&self, own: &OwnEventStore, creator: &str) -> Result<FoldOutput> {
+        let mut out = fold_v2(&self.read_fold_input(&own.list_uuid, creator).await?)?;
+        for _pass in 0..MAX_APPEND_PASSES {
+            if self.finish_pending_append(own, &out).await? {
+                return Ok(out);
+            }
+            out = fold_v2(&self.read_fold_input(&own.list_uuid, creator).await?)?;
+        }
+        Err(own.next_not_admitted(&out))
+    }
+
+    /// Whether the local author's next chain link in `out` is free. When its
+    /// slot is taken, this writes the record that the slot holds and returns
+    /// `false`: fold again.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`V2StoreError::NotAdmitted`] when a record of this author is
+    /// in the store but not in the chain, [`V2StoreError::Invalid`] when the
+    /// author is not on the current roster (its record would take a number and
+    /// never be admitted), plus client errors.
+    pub(super) async fn finish_pending_append(
+        &self,
+        own: &OwnEventStore,
+        out: &FoldOutput,
+    ) -> Result<bool> {
+        if let Some(author_seq) = out.held_back.get(&own.agent_id) {
+            return Err(V2StoreError::NotAdmitted {
+                topic: own.topic.clone(),
+                author_seq: *author_seq,
+            });
+        }
+        if !out.current_roster.contains(&own.agent_id) {
+            return Err(V2StoreError::Invalid(format!(
+                "the local agent {} is not on the current roster of list {}",
+                own.agent_id, own.list_uuid
+            )));
+        }
+        let (author_seq, _) = out.next_chain_link(&own.agent_id);
+        let slot = slot_key(&out.genesis_hash, author_seq);
+        let topic = slot_store_topic(&own.list_uuid, &own.agent_id);
+        let Some(held) = self.api.get_kv(&topic, &slot).await? else {
+            return Ok(true);
+        };
+        self.finish_append(own, &slot, &held.value).await?;
+        Ok(false)
     }
 
     /// Derive a deterministic, per-claim-unique fencing nonce for a new

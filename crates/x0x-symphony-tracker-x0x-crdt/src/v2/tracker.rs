@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{SecondsFormat, Utc};
+use tokio::sync::{Mutex, MutexGuard};
 use tracing::{debug, error, warn};
 
 use x0x_symphony_core::{
@@ -34,7 +35,7 @@ use super::events::{
     V2ListRef, V2_SCHEMA,
 };
 use super::fold::{fold_v2, FoldOutput, IssueStateV2, IssueStatusV2};
-use super::store::{OwnEventStore, V2StoreError, V2StoreManager};
+use super::store::{OwnEventStore, V2StoreError, V2StoreManager, MAX_APPEND_PASSES};
 use crate::client::{AddTaskDraft, TaskAction, X0xdApi};
 
 /// Timestamp used when no heartbeat data exists for a projection — folded
@@ -79,7 +80,9 @@ pub struct V2Tracker {
     agent_id: AgentId,
     own: tokio::sync::OnceCell<OwnEventStore>,
     display_list: tokio::sync::OnceCell<String>,
-    joined: tokio::sync::Mutex<BTreeSet<String>>,
+    joined: Mutex<BTreeSet<String>>,
+    /// Held from the view to the append, by one mutation at a time.
+    appending: Mutex<()>,
     /// Settle delay before the confirming re-read in `store_consumed`
     /// (an optimization narrowing the live-partition window, NOT a safety
     /// bound — spec §2.5).
@@ -96,6 +99,9 @@ impl std::fmt::Debug for V2Tracker {
             .finish_non_exhaustive()
     }
 }
+
+/// How long an append waits for the ones before it.
+const TURN_WAIT: Duration = Duration::from_secs(10);
 
 impl V2Tracker {
     /// Construct a v2 tracker engine.
@@ -114,7 +120,8 @@ impl V2Tracker {
             agent_id,
             own: tokio::sync::OnceCell::new(),
             display_list: tokio::sync::OnceCell::new(),
-            joined: tokio::sync::Mutex::new(BTreeSet::new()),
+            joined: Mutex::new(BTreeSet::new()),
+            appending: Mutex::new(()),
             settle,
         }
     }
@@ -196,7 +203,7 @@ impl V2Tracker {
     /// the list is re-read + re-folded until no new member appears. The
     /// loop is bounded — each pass must join at least one new member to
     /// continue, and rosters are small; the cap is surfaced loudly.
-    async fn fold_view(&self) -> x0x_symphony_core::Result<FoldOutput> {
+    async fn joined_view(&self) -> x0x_symphony_core::Result<FoldOutput> {
         const MAX_JOIN_PASSES: usize = 8;
         let mut out = self.read_and_fold().await?;
         for _pass in 0..MAX_JOIN_PASSES {
@@ -217,6 +224,56 @@ impl V2Tracker {
              for {}; refusing the partial view",
             self.list_ref.to_ref_string()
         )))
+    }
+
+    /// The view for a read. An append of ours that was cut short is finished
+    /// first, so that a claim we hold does not stay hidden until the next
+    /// append. When x0xd is not ready for that, neither is the view; an own chain
+    /// that has ended can still be read.
+    async fn fold_view(&self) -> x0x_symphony_core::Result<FoldOutput> {
+        let Some(own) = self.own.get() else {
+            return self.joined_view().await;
+        };
+        let (out, ready) = self.settled_view(own).await?;
+        if let Err(e) = ready {
+            if e.is_unavailable() {
+                return Err(store_err(&e));
+            }
+            debug!(error = %e, "the local agent cannot append to this v2 list");
+        }
+        Ok(out)
+    }
+
+    /// The view for a mutation, whose next chain link is free, and the turn to
+    /// append to it. Without turns, two jobs would often want one number. The
+    /// slots keep that safe, so after [`TURN_WAIT`] it goes on without its turn:
+    /// one request that x0xd never answers must not hold up all others.
+    async fn append_view(
+        &self,
+        own: &OwnEventStore,
+    ) -> x0x_symphony_core::Result<(Option<MutexGuard<'_, ()>>, FoldOutput)> {
+        let turn = tokio::time::timeout(TURN_WAIT, self.appending.lock()).await;
+        let (out, ready) = self.settled_view(own).await?;
+        ready.map_err(|e| store_err(&e))?;
+        Ok((turn.ok(), out))
+    }
+
+    /// Finish appends that were cut short, one per pass. The second value says
+    /// whether the next chain link is free.
+    async fn settled_view(
+        &self,
+        own: &OwnEventStore,
+    ) -> x0x_symphony_core::Result<(FoldOutput, Result<(), V2StoreError>)> {
+        let mut out = self.joined_view().await?;
+        for _pass in 0..MAX_APPEND_PASSES {
+            match self.manager.finish_pending_append(own, &out).await {
+                Ok(true) => return Ok((out, Ok(()))),
+                Ok(false) => out = self.joined_view().await?,
+                Err(e) => return Ok((out, Err(e))),
+            }
+        }
+        let error = own.next_not_admitted(&out);
+        Ok((out, Err(error)))
     }
 
     async fn read_and_fold(&self) -> x0x_symphony_core::Result<FoldOutput> {
@@ -585,7 +642,7 @@ impl Tracker for V2Tracker {
 
     async fn create_issue(&self, draft: IssueDraft) -> x0x_symphony_core::Result<Issue> {
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         // Fresh, collision-resistant issue id (no uuid dependency needed).
         let issue_id = format!(
             "i{}",
@@ -618,6 +675,7 @@ impl Tracker for V2Tracker {
             .append_transition(own, &event)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         self.display_add_issue(&issue_id, &draft.title, &description)
             .await;
         let confirm = self.fold_view().await?;
@@ -652,7 +710,7 @@ impl Tracker for V2Tracker {
     async fn claim(&self, id: &IssueId, agent_id: &AgentId) -> x0x_symphony_core::Result<Claim> {
         self.require_local_agent(agent_id, "claim")?;
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let issue = out
             .issues
             .get(id.as_str())
@@ -673,7 +731,13 @@ impl Tracker for V2Tracker {
             .manager
             .append_transition(own, &event)
             .await
-            .map_err(|e| store_err(&e))?;
+            .map_err(|e| match e {
+                // This claim was not made, so there is nothing to give back.
+                // Another process may hold the claim that has the number.
+                V2StoreError::SeqTaken { .. } => terr(format!("no claim on {id}: {e}")),
+                _ => store_err(&e),
+            })?;
+        drop(turn);
         // Confirming re-fold: the fold, not the append, decides the winner.
         let confirm = self.fold_view().await?;
         let confirmed = confirm
@@ -729,7 +793,7 @@ impl Tracker for V2Tracker {
         self.require_local_agent(&claim.by, "release")?;
         let issue_id = claim_issue_id(claim)?;
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let (claim_nonce, claimed_event_hash) = self.require_own_fence(&out, issue_id.as_str())?;
         // The v1 release reason is local diagnostics only — never a fold
         // input (spec §2.6).
@@ -746,6 +810,7 @@ impl Tracker for V2Tracker {
             .append_transition(own, &event)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         Ok(())
     }
 
@@ -753,7 +818,7 @@ impl Tracker for V2Tracker {
         self.require_local_agent(&claim.by, "handoff")?;
         let issue_id = claim_issue_id(claim)?;
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let (claim_nonce, claimed_event_hash) = self.require_own_fence(&out, issue_id.as_str())?;
         let (author_seq, prev_own_event_hash) = out.next_chain_link(self.agent_id.as_str());
         let handoff_event = HandoffEventV2 {
@@ -801,6 +866,7 @@ impl Tracker for V2Tracker {
             .append_transition(own, &complete)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         self.display_reconcile(issue_id.as_str(), TaskAction::Complete)
             .await;
         Ok(())
@@ -826,7 +892,7 @@ impl Tracker for V2Tracker {
         self.require_local_agent(&claim.by, "block")?;
         let issue_id = claim_issue_id(claim)?;
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let (claim_nonce, claimed_event_hash) = self.require_own_fence(&out, issue_id.as_str())?;
         let block_reason = if reason.code == ReleaseReasonCode::AwaitingApproval {
             BlockReason::AwaitingApproval
@@ -848,6 +914,7 @@ impl Tracker for V2Tracker {
             .append_transition(own, &event)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         Ok(())
     }
 
@@ -862,7 +929,7 @@ impl Tracker for V2Tracker {
             debug!(code = %reason.code.as_str(), "v2 requeue reason is diagnostics only");
         }
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let issue = out.issues.get(issue_id.as_str()).ok_or_else(|| {
             terr(format!(
                 "issue {issue_id} does not exist in the folded list"
@@ -925,6 +992,7 @@ impl Tracker for V2Tracker {
             .append_transition(own, &event)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         Ok(())
     }
 
@@ -967,7 +1035,7 @@ impl Tracker for V2Tracker {
     async fn store_approval(&self, event: &ApprovalEvent) -> x0x_symphony_core::Result<()> {
         self.require_local_agent(&event.approver_agent_id, "approval")?;
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let st = out.issues.get(event.issue_id.as_str()).ok_or_else(|| {
             terr(format!(
                 "issue {} does not exist in the folded list",
@@ -1021,12 +1089,13 @@ impl Tracker for V2Tracker {
             .append_approval(own, &approval)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         Ok(())
     }
 
     async fn store_consumed(&self, event: &ApprovalConsumed) -> x0x_symphony_core::Result<()> {
         let own = self.own().await?;
-        let out = self.fold_view().await?;
+        let (turn, out) = self.append_view(own).await?;
         let st = out.issues.get(event.issue_id.as_str()).ok_or_else(|| {
             terr(format!(
                 "issue {} does not exist in the folded list",
@@ -1088,6 +1157,7 @@ impl Tracker for V2Tracker {
             .append_consume(own, &consume)
             .await
             .map_err(|e| store_err(&e))?;
+        drop(turn);
         // Consume-then-confirm (spec §2.6): the settle re-read narrows the
         // live-partition window; the deterministic fold winner is the
         // safety property. A lost race is an ERROR — the orchestrator must

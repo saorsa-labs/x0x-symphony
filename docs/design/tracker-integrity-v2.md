@@ -89,6 +89,43 @@ one deliberate refinement over the r2 sketch ("hb-<issue> in own store"),
 forced by C1's append-only resolution; semantics are unchanged
 (non-authoritative, never affect folded state).
 
+Numbers are claimed before they are used. Each author has a second
+`append_only` store, `symphony2-sl-<list-uuid>-<author-agent-id>`, with one key
+per number: `slot-<genesis-hash>-<author_seq:020>`. Its value is the whole
+signed envelope of the record that has the number. Peers do not join it, and it
+is **never a fold input**.
+
+- An append writes the slot, and after that is acknowledged the record. A PUT
+  whose writer has died or given up can still arrive later. A late slot PUT is
+  refused by the slot that is there, and a late record PUT carries the bytes
+  that its slot holds. So no `author_seq` is given to two records.
+- An append that finds its slot taken writes the record that the slot holds, if
+  it is missing, and fails with `SeqTaken`: read again. This is so even for the
+  same content, because two processes may be about to act on one consume.
+- Once `ensure_surfaces` has opened the author's stores, every view of the
+  tracker, for a read or an append, first looks at the slot of the author's next
+  number. If it is taken, that append was cut short: its record is written and
+  the list is folded again. So after a restart, a claim that was cut short is
+  seen before old claims are given back. While x0xd is not ready for this, the
+  view fails. A consume that is finished in this way spends the approval without
+  executing, as after any crash between the two. The record keeps its lamport: while x0xd or the process is away, a
+  peer's claim can win and later lose against it, as after a partition.
+- An append whose slot is written but not its record fails with `Unfinished`,
+  which counts as "x0xd is away": it may take effect. `SeqTaken` allows a new try
+  too, except for a claim, which was then not made and must not be given back.
+  The appends of one tracker take turns, which only saves tries that would lose.
+- An append is refused with `NotAdmitted` while a valid record of the author is
+  in the store but not in the chain (`FoldOutput::held_back`). This includes a
+  record whose roster epoch has not arrived here yet. An append is also refused
+  when the author is not on the current roster.
+- Bytes in a slot that are no record stop the chain with an error. x0xd never
+  stores half a value.
+
+This holds for all processes that use one x0xd. It does not hold for one agent
+key on two daemons, or while a version without slots still writes for the same
+author: stop that one before starting this one. In the interim `signed` mode a
+PUT overwrites, so there a late slot PUT can still give a number out twice.
+
 ### 1.1 Envelope and hashing
 
 Every signed record is stored as an `EventEnvelope` JSON document carrying
@@ -216,7 +253,7 @@ An `ev-*` record is admissible iff ALL of:
    remaining events inadmissible. A fork (two signature-valid events with the
    same seq) additionally surfaces `ForkEvidence {author, seq, hashes}` —
    two signed events with one seq are self-authenticating proof of
-   equivocation.
+   equivocation. An honest author cannot fork by a late write (§1, slots).
 8. **Lamport cap (C7)**: evaluated to a **fixpoint** over the surviving
    candidate set so that only events admitted in the FINAL set contribute to
    the horizon — a rejected or truncated event contributes nothing. Each
@@ -347,7 +384,7 @@ gossip records (out of WP-B2 scope, unchanged).
 | `heartbeat(claim)` | fold-fence check (we hold the winning claim), then `hb-<issue>` write in the mutable heartbeat companion store. Never a fold input. |
 | `release(claim, reason)` | fold-fence → append `Release`. The v1 release `reason` is local diagnostics only (logged), NOT a fold input — except that the orchestrator's `block()` carries it (next row). |
 | `block(claim, reason)` | fold-fence → append `Block` with `reason = AwaitingApproval` when the v1 code is `awaiting_approval`, else `Other{detail}` (never requeue-able, C6). |
-| `handoff(claim, handoff)` | fold-fence → append `HandoffEventV2` (chained) then `Complete` (chained, next seq). Crash between the two leaves a fenced handoff on a still-claimed issue; re-delivery appends a fresh pair (handoffs are append-only artifacts, `Complete` is idempotent-by-fence). |
+| `handoff(claim, handoff)` | fold-fence → append `HandoffEventV2` (chained) then `Complete` (chained, next seq). Crash between the two leaves a fenced handoff on a still-claimed issue; re-delivery first finishes a `Complete` whose number is claimed, and else appends a fresh pair (handoffs are append-only artifacts, `Complete` is idempotent-by-fence). |
 | `requeue_blocked(id, reason)` | fold → require `Blocked{AwaitingApproval}` → the LOCAL agent signs an `ApprovalPayloadV2` (kind `"approval"`) binding the current block hash + parked nonce, embeds it as the C6 justification, appends `Requeue`. Any other block reason is refused (v1 parity, and the fold would reject it anyway). |
 | `load_approval_state(id)` | fold ledger read: admitted approvals for the issue → v1 `ApprovalEvent`s, effective consumes → v1 `ApprovalConsumed`s, via the v1-interop carrier (below). |
 | `store_approval(event)` | requires `event.approver_agent_id` == the local author (v2 records are author-signed; a foreign approver's record cannot be minted into our store — that is the point). Appends an `ApprovalEventV2` binding the issue's current `open_event_hash`, carrying the verbatim v1 event in the carrier field. |
@@ -518,4 +555,6 @@ once (second evaluation pends, one durable `cs-` record), partition-heal
 competing consume → `AbortCompetingConsume` with zero local executions,
 crash-after-consume → zero executions until re-approval then exactly once
 per approval, expired-at-gate approval still folding, denial blocking, and
-non-claim-winner refusal.
+non-claim-winner refusal. For each chained record type and each of the two
+writes of an append, it also covers a crash whose PUT arrives, never arrives,
+or arrives after the restarted process has appended.

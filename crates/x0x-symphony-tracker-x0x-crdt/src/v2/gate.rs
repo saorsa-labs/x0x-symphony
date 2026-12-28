@@ -120,11 +120,7 @@ impl<'m> V2ApprovalGate<'m> {
         entropy_seed: &str,
     ) -> Result<V2GateDecision> {
         // ---- First fold: establish claim fence + approval candidates -----
-        let input = self
-            .manager
-            .read_fold_input(&own.list_uuid, creator)
-            .await?;
-        let out = fold_v2(&input).map_err(V2StoreError::Refused)?;
+        let out = self.manager.append_view(own, creator).await?;
         let Some(issue) = out.issues.get(issue_id) else {
             return Err(V2StoreError::Invalid(format!(
                 "issue {issue_id} does not exist in the folded list"

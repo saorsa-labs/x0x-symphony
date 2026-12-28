@@ -24,11 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::events::{
-    ApprovalEventV2, ApprovalPayloadV2, ApprovalVerdictV2, BlockReason, ConsumeEventV2,
-    EventEnvelope, GenesisManifestV2, HandoffEventV2, RosterEventV2, TransitionEventV2,
-    TransitionKind, APPROVAL_CONTEXT_V2, APPROVAL_KEY_PREFIX, CARD_SELF_KEY, CONSUME_CONTEXT_V2,
-    CONSUME_KEY_PREFIX, EVENT_KEY_PREFIX, GENESIS_CONTEXT_V2, GENESIS_KEY, HANDOFF_CONTEXT_V2,
-    HANDOFF_KEY_PREFIX, ROSTER_CONTEXT_V2, ROSTER_KEY_PREFIX, TRANSITION_CONTEXT_V2, V2_SCHEMA,
+    ApprovalEventV2, ApprovalPayloadV2, ApprovalVerdictV2, BlockReason, ChainedHead,
+    ConsumeEventV2, EventEnvelope, GenesisManifestV2, HandoffEventV2, RosterEventV2,
+    TransitionEventV2, TransitionKind, APPROVAL_CONTEXT_V2, APPROVAL_KEY_PREFIX, CARD_SELF_KEY,
+    CONSUME_CONTEXT_V2, CONSUME_KEY_PREFIX, EVENT_KEY_PREFIX, GENESIS_CONTEXT_V2, GENESIS_KEY,
+    HANDOFF_CONTEXT_V2, HANDOFF_KEY_PREFIX, ROSTER_CONTEXT_V2, ROSTER_KEY_PREFIX,
+    TRANSITION_CONTEXT_V2, V2_SCHEMA,
 };
 use super::identity::derive_agent_id_hex;
 use x0x_symphony_core::sha256_hex;
@@ -253,6 +254,12 @@ pub struct FoldOutput {
     /// Per-author chain tips over the ADMITTED set: highest `author_seq` and
     /// that event's hash. Appenders use [`FoldOutput::next_chain_link`].
     pub author_chain_tips: BTreeMap<String, ChainTipV2>,
+    /// Lowest `author_seq` of each author's records that are valid by
+    /// themselves but not admitted: fork, gap, link break, lamport cap, or a
+    /// roster epoch that has not arrived here yet. Such an author must not
+    /// append: the number is taken, or will be.
+    #[serde(default)]
+    pub held_back: BTreeMap<String, u64>,
 }
 
 /// A recorded (fold-fenced) handoff (WP-B2).
@@ -494,6 +501,12 @@ pub fn fold_v2(input: &FoldInput) -> Result<FoldOutput, ListRefusal> {
 
     // ---- Phase 1: per-stream candidate admission ---------------------------
     let mut per_author: BTreeMap<String, Vec<Admitted>> = BTreeMap::new();
+    // Lowest `author_seq` per author that a record may still get later.
+    let mut held_back: BTreeMap<String, u64> = BTreeMap::new();
+    let mut hold = |author: &str, seq: u64| {
+        let lowest = held_back.entry(author.to_owned()).or_insert(seq);
+        *lowest = seq.min(*lowest);
+    };
     for (owner, stream) in &streams {
         if let Some(reason) = conflicted.get(owner) {
             // Conflicting card-self: no deterministic four-way binding is
@@ -525,7 +538,19 @@ pub fn fold_v2(input: &FoldInput) -> Result<FoldOutput, ListRefusal> {
                 &rosters,
             ) {
                 Ok(admitted) => candidates.push(admitted),
-                Err(reason) => rejections.push(admission_rejection(owner, &record.key, reason)),
+                Err(reason) => {
+                    rejections.push(admission_rejection(owner, &record.key, reason));
+                    if let Some(seq) = awaits_roster(
+                        record,
+                        owner,
+                        &card,
+                        &input.list_uuid,
+                        &genesis_hash,
+                        rosters.len(),
+                    ) {
+                        hold(owner, seq);
+                    }
+                }
             }
         }
         per_author.insert(owner.clone(), candidates);
@@ -558,6 +583,13 @@ pub fn fold_v2(input: &FoldInput) -> Result<FoldOutput, ListRefusal> {
         if adm.author_seq >= tip.author_seq {
             tip.author_seq = adm.author_seq;
             tip.last_event_hash.clone_from(&adm.event_hash);
+        }
+    }
+
+    let admitted_hashes: BTreeSet<&str> = admitted.iter().map(|a| a.event_hash.as_str()).collect();
+    for cand in per_author.values().flatten() {
+        if !admitted_hashes.contains(cand.event_hash.as_str()) {
+            hold(&cand.author, cand.author_seq);
         }
     }
 
@@ -663,6 +695,7 @@ pub fn fold_v2(input: &FoldInput) -> Result<FoldOutput, ListRefusal> {
         losing_consumes,
         handoffs,
         author_chain_tips,
+        held_back,
     })
 }
 
@@ -1052,6 +1085,27 @@ fn check_chained_common<'r>(
         ));
     }
     Ok(roster)
+}
+
+/// The `author_seq` of a record that is not admitted only because it names a
+/// roster epoch that has not arrived yet. When it does, the record counts.
+fn awaits_roster(
+    record: &StoreRecord,
+    owner: &str,
+    card: &[u8],
+    list_uuid: &str,
+    genesis_hash: &str,
+    known_epochs: usize,
+) -> Option<u64> {
+    let envelope = EventEnvelope::decode(&record.value).ok()?;
+    let head = ChainedHead::decode(&envelope.payload_bytes().ok()?).ok()?;
+    let is_waiting = usize::try_from(head.roster_epoch).is_ok_and(|epoch| epoch >= known_epochs)
+        && head.actor == owner
+        && head.list_uuid == list_uuid
+        && head.genesis_manifest_hash == genesis_hash
+        && check_envelope_key(&envelope, owner, card).is_ok()
+        && envelope.verify(&envelope.context).is_ok();
+    is_waiting.then_some(head.author_seq)
 }
 
 /// Admit one chained record, dispatching on its key prefix.

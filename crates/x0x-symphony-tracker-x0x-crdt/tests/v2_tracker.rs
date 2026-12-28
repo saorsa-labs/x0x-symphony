@@ -28,8 +28,8 @@ use tokio::sync::Mutex;
 
 use x0x_symphony_core::{
     content_hash, sha256_hex, AgentId, ApprovalEvent, ApprovalVerdict, Handoff, IssueId,
-    IssueState, PollContext, ReleaseReason, ReleaseReasonCode, SignatureEnvelope, Tracker,
-    ValidationResult, ValidationStatus,
+    IssueState, PollContext, ReleaseReason, ReleaseReasonCode, SignatureEnvelope, SymphonyError,
+    Tracker, ValidationResult, ValidationStatus,
 };
 use x0x_symphony_signing::{AgentInfo, SignResponse, SigningClient, SigningError, VerifyOutcome};
 use x0x_symphony_tracker_x0x_crdt::{
@@ -40,9 +40,9 @@ use x0x_symphony_tracker_x0x_crdt::{
     },
     v2::{
         events::{
-            approval_key, event_key, event_store_topic, ApprovalEventV2, ApprovalVerdictV2,
-            EventEnvelope, GenesisManifestV2, GenesisPolicy, TransitionEventV2, TransitionKind,
-            APPROVAL_CONTEXT_V2, CARD_SELF_KEY, GENESIS_CONTEXT_V2, GENESIS_KEY,
+            approval_key, event_key, event_store_topic, slot_store_topic, ApprovalEventV2,
+            ApprovalVerdictV2, EventEnvelope, GenesisManifestV2, GenesisPolicy, TransitionEventV2,
+            TransitionKind, APPROVAL_CONTEXT_V2, CARD_SELF_KEY, GENESIS_CONTEXT_V2, GENESIS_KEY,
             TRANSITION_CONTEXT_V2, V2_SCHEMA,
         },
         identity::{assemble_external_dst, derive_agent_id_hex},
@@ -137,7 +137,7 @@ impl SigningClient for LocalSigner {
 // ---------------------------------------------------------------------------
 // In-memory x0xd double: implements BOTH the v1 `X0xdApi` (tasks + kv
 // blobs + the v2 display TaskList) and the v2 `V2StoreApi` (append-only
-// event stores). Append-only is enforced for `symphony2-ev-*` topics only,
+// event stores). Append-only is enforced for the stores created that way,
 // exactly like x0x WP-X.
 // ---------------------------------------------------------------------------
 
@@ -164,6 +164,14 @@ struct InMemoryX0xd {
     /// When set, writes to heartbeat companion stores fail (blocker-1
     /// failure injection: heartbeats are non-authoritative).
     fail_heartbeat_puts: Mutex<bool>,
+    /// When set, the next record for an event store does not get through.
+    lose_next_record: Mutex<bool>,
+    /// When set, slot stores are not restored yet.
+    slots_are_away: Mutex<bool>,
+    /// When set, x0xd never answers the next write of a record.
+    stall_next_record: Mutex<bool>,
+    /// When set, another process takes the next number at the last moment.
+    next_number_is_taken: Mutex<bool>,
     /// Records that become visible only after a key with the batch's
     /// trigger prefix is written — deterministic partition-heal staging.
     staged: Mutex<Vec<StagedBatch>>,
@@ -295,6 +303,14 @@ impl V2StoreApi for InMemoryX0xd {
         topic: &str,
         key: &str,
     ) -> std::result::Result<Option<KvValue>, ClientError> {
+        // Let other tasks in, as a real request does.
+        tokio::task::yield_now().await;
+        if topic.starts_with("symphony2-sl-") && *self.slots_are_away.lock().await {
+            return Err(ClientError::Http {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                body: "injected outage".to_owned(),
+            });
+        }
         let kv = self.kv.lock().await;
         Ok(kv
             .get(&(topic.to_owned(), key.to_owned()))
@@ -319,6 +335,27 @@ impl V2StoreApi for InMemoryX0xd {
             return Err(ClientError::Http {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 body: "injected heartbeat-store failure".to_owned(),
+            });
+        }
+        if topic.starts_with("symphony2-sl-")
+            && std::mem::take(&mut *self.next_number_is_taken.lock().await)
+        {
+            let mut kv = self.kv.lock().await;
+            let other = kv.iter().find(|((t, _), _)| t == topic);
+            let other = other.map(|(_, record)| record.clone()).unwrap_or_default();
+            kv.insert((topic.to_owned(), key.to_owned()), other);
+        }
+        if topic.starts_with("symphony2-ev-")
+            && std::mem::take(&mut *self.stall_next_record.lock().await)
+        {
+            std::future::pending::<()>().await;
+        }
+        if topic.starts_with("symphony2-ev-")
+            && std::mem::take(&mut *self.lose_next_record.lock().await)
+        {
+            return Err(ClientError::Http {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                body: "injected loss of a record".to_owned(),
             });
         }
         if self.is_append_only(topic).await {
@@ -545,11 +582,6 @@ impl V2World {
         let daemon = Arc::new(InMemoryX0xd::default());
         let me = Arc::new(Author::generate()?);
         daemon.set_local_agent(&me.id).await;
-        let manager = V2StoreManager::new(
-            daemon.clone(),
-            Arc::new(LocalSigner { author: me.clone() }),
-            StorePolicyMode::AppendOnly,
-        );
         let mut genesis_hash = String::new();
         if !extra_members.is_empty() {
             // Pre-seed a multi-member genesis (creator-signed) so
@@ -581,17 +613,7 @@ impl V2World {
                     .await;
             }
         }
-        let tracker = V2Tracker::new(
-            manager,
-            V2ListRef {
-                list_uuid: list_uuid.to_owned(),
-                creator: me.id.clone(),
-            },
-            AgentId::new(me.id.clone())?,
-            Some(daemon.clone() as Arc<dyn X0xdApi>),
-            Duration::ZERO,
-        );
-        tracker.ensure_surfaces().await?;
+        let tracker = Self::start(&daemon, &me, list_uuid).await?;
         if genesis_hash.is_empty() {
             // Self-published genesis: recover its hash from the store.
             let topic = event_store_topic(list_uuid, &me.id);
@@ -609,6 +631,31 @@ impl V2World {
             list_uuid: list_uuid.to_owned(),
             genesis_hash,
         })
+    }
+
+    /// A tracker as a process has it after its start.
+    async fn start(
+        daemon: &Arc<InMemoryX0xd>,
+        me: &Arc<Author>,
+        list_uuid: &str,
+    ) -> TestResult<V2Tracker> {
+        let manager = V2StoreManager::new(
+            daemon.clone(),
+            Arc::new(LocalSigner { author: me.clone() }),
+            StorePolicyMode::AppendOnly,
+        );
+        let tracker = V2Tracker::new(
+            manager,
+            V2ListRef {
+                list_uuid: list_uuid.to_owned(),
+                creator: me.id.clone(),
+            },
+            AgentId::new(me.id.clone())?,
+            Some(daemon.clone() as Arc<dyn X0xdApi>),
+            Duration::ZERO,
+        );
+        tracker.ensure_surfaces().await?;
+        Ok(tracker)
     }
 }
 
@@ -848,6 +895,215 @@ async fn v2_claim_race_has_one_deterministic_winner() -> TestResult {
         again[0].claim.as_ref().map(|c| c.by.as_str().to_owned()),
         winner
     );
+    Ok(())
+}
+
+/// Before each step of an issue's life, an append is cut short: its number is
+/// claimed, but its record does not get through. The step finishes that
+/// append and takes the next number.
+#[tokio::test]
+async fn every_append_first_finishes_one_that_was_cut_short() -> TestResult {
+    let world = V2World::new("cut-short", &[]).await?;
+    let tracker: &dyn Tracker = &world.tracker;
+    let agent = AgentId::new(world.me.id.clone())?;
+    let awaiting = || ReleaseReason::new(ReleaseReasonCode::AwaitingApproval, "parked");
+    let cut_short = || async {
+        *world.daemon.lose_next_record.lock().await = true;
+        let lost = tracker.create_issue(draft("lost", "")).await;
+        assert!(lost.is_err(), "{lost:?}");
+        assert!(!*world.daemon.lose_next_record.lock().await);
+    };
+
+    cut_short().await;
+    let issue = tracker.create_issue(draft("kept", "")).await?;
+    cut_short().await;
+    let claim = tracker.claim(&issue.id, &agent).await?;
+    cut_short().await;
+    tracker.block(&claim, awaiting()).await?;
+    cut_short().await;
+    tracker.requeue_blocked(&issue.id, awaiting()).await?;
+    let claim = tracker.claim(&issue.id, &agent).await?;
+    cut_short().await;
+    tracker.release(&claim, awaiting()).await?;
+
+    let content = content_hash(
+        &tracker
+            .fetch_by_ids(std::slice::from_ref(&issue.id))
+            .await?[0],
+    );
+    let approval = ApprovalEvent {
+        issue_id: issue.id.clone(),
+        content_hash: content.clone(),
+        signer_agent_id: agent.clone(),
+        verdict: ApprovalVerdict::Approve,
+        approved_at: "2026-07-16T00:00:00Z".to_owned(),
+        approver_agent_id: agent.clone(),
+        claim_id: None,
+        signature: None,
+    };
+    cut_short().await;
+    tracker.store_approval(&approval).await?;
+    let claim = tracker.claim(&issue.id, &agent).await?;
+    cut_short().await;
+    let consumed = x0x_symphony_core::ApprovalConsumed::new(
+        issue.id.clone(),
+        content,
+        agent.clone(),
+        "nonce-1",
+        "2026-07-16T00:00:01Z",
+        SignatureEnvelope::new("a", "c", "cGs=", "c2ln", "h", agent.as_str()),
+    );
+    tracker.store_consumed(&consumed).await?;
+    cut_short().await;
+    tracker.handoff(&claim, Handoff::new("shipped")).await?;
+
+    // Eight that were cut short, ten steps, and a handoff has two records.
+    let topic = event_store_topic(&world.list_uuid, &world.me.id);
+    let slots = slot_store_topic(&world.list_uuid, &world.me.id);
+    let issues = tracker.list_issues().await?;
+    assert_eq!(issues.iter().filter(|i| i.title == "lost").count(), 8);
+    let mut records = 0;
+    for prefix in ["ev-", "ap-", "cs-", "ho-"] {
+        records += world.daemon.count_keys_with_prefix(&topic, prefix).await;
+    }
+    assert_eq!(records, 19);
+    assert_eq!(
+        world.daemon.count_keys_with_prefix(&slots, "slot-").await,
+        records
+    );
+    Ok(())
+}
+
+/// A claim whose record did not get through may count later, so its error says
+/// "try again", and nobody has to wait for the next append to see it: the next
+/// read shows it, also after a restart, and it can be given back.
+#[tokio::test]
+async fn a_claim_that_was_cut_short_is_seen_and_can_be_given_back() -> TestResult {
+    for restarted in [false, true] {
+        let mut world = V2World::new("cut-claim", &[]).await?;
+        let agent = AgentId::new(world.me.id.clone())?;
+        let issue = world.tracker.create_issue(draft("t", "")).await?;
+        *world.daemon.lose_next_record.lock().await = true;
+        let lost = world.tracker.claim(&issue.id, &agent).await;
+        assert!(
+            lost.as_ref().is_err_and(SymphonyError::is_unavailable),
+            "{lost:?}"
+        );
+
+        if restarted {
+            world.tracker = V2World::start(&world.daemon, &world.me, &world.list_uuid).await?;
+        }
+        *world.daemon.slots_are_away.lock().await = true;
+        let too_early = world.tracker.fetch_claimed(Some(&agent)).await;
+        assert!(
+            too_early.as_ref().is_err_and(SymphonyError::is_unavailable),
+            "{too_early:?}"
+        );
+        *world.daemon.slots_are_away.lock().await = false;
+        let claimed = world.tracker.fetch_claimed(Some(&agent)).await?;
+        assert_eq!(claimed.len(), 1, "restarted: {restarted}");
+        let claim = claimed[0].claim.clone().ok_or_else(|| err("no claim"))?;
+        let reason = ReleaseReason::new(ReleaseReasonCode::Other, "given back");
+        world.tracker.release(&claim, reason).await?;
+        world.tracker.claim(&issue.id, &agent).await?;
+    }
+    Ok(())
+}
+
+/// When another process of the same agent takes the number, a new try helps.
+/// Only a claim must not say so: its caller would give the claim back, and that
+/// could be the one the other process has just made.
+#[tokio::test]
+async fn only_a_claim_that_lost_its_number_is_not_to_be_given_back() -> TestResult {
+    let world = V2World::new("taken-claim", &[]).await?;
+    let agent = AgentId::new(world.me.id.clone())?;
+    let issue = world.tracker.create_issue(draft("t", "")).await?;
+    *world.daemon.next_number_is_taken.lock().await = true;
+    let lost = world.tracker.claim(&issue.id, &agent).await;
+    assert!(
+        matches!(&lost, Err(e @ SymphonyError::Tracker(why))
+            if !e.is_unavailable() && why.contains("taken")),
+        "{lost:?}"
+    );
+
+    let world = V2World::new("taken-release", &[]).await?;
+    let agent = AgentId::new(world.me.id.clone())?;
+    let issue = world.tracker.create_issue(draft("t", "")).await?;
+    let claim = world.tracker.claim(&issue.id, &agent).await?;
+    *world.daemon.next_number_is_taken.lock().await = true;
+    let reason = ReleaseReason::new(ReleaseReasonCode::Other, "done");
+    let lost = world.tracker.release(&claim, reason).await;
+    assert!(
+        matches!(&lost, Err(SymphonyError::Unavailable(why)) if why.contains("taken")),
+        "{lost:?}"
+    );
+    Ok(())
+}
+
+/// The own chain cannot go on, here because a record is missing. Appending is an
+/// error and writes nothing; reading goes on.
+#[tokio::test]
+async fn a_broken_own_chain_can_be_read_but_not_appended_to() -> TestResult {
+    let world = V2World::new("broken", &[]).await?;
+    world.tracker.create_issue(draft("before", "")).await?;
+    let gap = TransitionEventV2 {
+        schema: V2_SCHEMA,
+        list_uuid: world.list_uuid.clone(),
+        genesis_manifest_hash: world.genesis_hash.clone(),
+        roster_epoch: 0,
+        issue_id: "old".to_owned(),
+        actor: world.me.id.clone(),
+        lamport: 2,
+        author_seq: 3,
+        prev_own_event_hash: sha256_hex(b"missing"),
+        kind: TransitionKind::open("old", "old"),
+    };
+    let payload = gap.to_signed_bytes().map_err(err)?;
+    let envelope = world.me.sign_envelope(TRANSITION_CONTEXT_V2, &payload)?;
+    let topic = event_store_topic(&world.list_uuid, &world.me.id);
+    let key = event_key("old", &sha256_hex(&payload));
+    let bytes = envelope.encode().map_err(err)?;
+    world.daemon.seed(&topic, &key, bytes).await;
+
+    let before = world.daemon.kv.lock().await.clone();
+    let refused = world.tracker.create_issue(draft("after", "")).await;
+    assert!(
+        matches!(&refused, Err(SymphonyError::Tracker(why)) if why.contains("not admitted")),
+        "{refused:?}"
+    );
+    assert_eq!(*world.daemon.kv.lock().await, before);
+    assert_eq!(world.tracker.list_issues().await?.len(), 1);
+    Ok(())
+}
+
+/// Jobs of one process append at the same time. They take turns, so none of
+/// them loses its number.
+#[tokio::test]
+async fn appends_of_one_process_take_turns() -> TestResult {
+    let world = V2World::new("turns", &[]).await?;
+    let create = |title| world.tracker.create_issue(draft(title, ""));
+    let (a, b, c) = tokio::join!(create("a"), create("b"), create("c"));
+    for created in [a, b, c] {
+        created?;
+    }
+    assert_eq!(world.tracker.list_issues().await?.len(), 3);
+    Ok(())
+}
+
+/// An append that x0xd never answers does not hold up the others for long.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_append_does_not_hold_up_the_others() -> TestResult {
+    let world = V2World::new("stalled", &[]).await?;
+    *world.daemon.stall_next_record.lock().await = true;
+    let stalled = world.tracker.create_issue(draft("stalled", ""));
+    let other = world.tracker.create_issue(draft("other", ""));
+    let other = tokio::time::timeout(Duration::from_mins(1), other);
+    tokio::select! {
+        biased;
+        stalled = stalled => return Err(err(format!("not stalled: {stalled:?}"))),
+        other = other => other??,
+    };
+    assert_eq!(world.tracker.list_issues().await?.len(), 2);
     Ok(())
 }
 
