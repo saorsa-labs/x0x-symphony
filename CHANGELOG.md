@@ -93,6 +93,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An outage during an approval check no longer blocks the issue for good. The
   claim is given back and the check is repeated; nothing is dispatched until the
   signature is verified.
+- An agent's chain in a `symphony2:` list no longer ends when a write to `x0xd`
+  arrives late, after a restart or a timeout. Two records could get one number,
+  and everything that the agent wrote after them was ignored without an error.
+  Numbers are now claimed first, in a second store of the agent's own, and an
+  append that was cut short is finished by the next look at the list. After an
+  update, stop the old version before starting the new one. Chains that ended
+  before this fix stay ended, but appending to one is now an error.
 - A malformed signature counts as invalid, instead of as a failure of `x0xd`.
 - An error from a runner no longer ends `x0x-symphonyd`. The attempt fails, its
   reason is saved in `stderr.log` in the proof folder, and the issue is blocked

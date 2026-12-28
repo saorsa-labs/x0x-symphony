@@ -4,7 +4,7 @@
 //! FIPS-204 implementation x0xd signs with) and drives `fold_v2` directly:
 //! the fold is a pure function, so no daemon is required.
 
-use std::error::Error;
+use std::{collections::BTreeMap, error::Error};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use saorsa_pqc::{MlDsa65, MlDsaOperations, MlDsaSecretKey};
@@ -581,6 +581,40 @@ fn roster_update_admits_new_member_at_new_epoch_only() -> TestResult {
     assert!(!out.issues.contains_key("i3"));
     assert_some_reason_contains(&out, "not a roster member at epoch 0")?;
     assert_some_reason_contains(&out, "unknown roster epoch 7")?;
+    // The record at seq 2 can never count, the one at seq 3 may still.
+    assert_eq!(out.held_back, BTreeMap::from([(b.id.clone(), 3)]));
+    Ok(())
+}
+
+/// Records with an unknown roster epoch: one of this list holds the chain, one
+/// of another list or with a wrong signature does not.
+#[test]
+fn only_a_record_that_may_still_count_holds_the_chain() -> TestResult {
+    let a = Author::generate()?;
+    let fixture = make_genesis(&a, "list-held", &[&a])?;
+    let open = || TransitionKind::open("t", "s");
+    let held = |records: &[&StoreRecord]| -> TestResult<Option<u64>> {
+        let mut all = vec![fixture.genesis_record.clone()];
+        all.extend(records.iter().copied().cloned());
+        let out = fold(&fixture, &a, vec![stream(&a, all)]).map_err(|e| err(e.to_string()))?;
+        Ok(out.held_back.get(&a.id).copied())
+    };
+
+    let mut foreign = Chain::new(&a, &fixture);
+    foreign.genesis_hash = sha256_hex(b"another genesis");
+    assert_eq!(held(&[&foreign.next(7, "i1", 1, open())?.1])?, None);
+
+    let mut chain = Chain::new(&a, &fixture);
+    let (_, first) = chain.next(7, "i1", 1, open())?;
+    let (_, second) = chain.next(7, "i2", 2, open())?;
+    let mut forged = EventEnvelope::decode(&first.value).map_err(err)?;
+    forged.signature_b64 = EventEnvelope::decode(&second.value)
+        .map_err(err)?
+        .signature_b64;
+    assert_eq!(held(&[&envelope_record(&first.key, &forged)?])?, None);
+
+    assert_eq!(held(&[&second])?, Some(2));
+    assert_eq!(held(&[&first, &second])?, Some(1));
     Ok(())
 }
 
