@@ -11,15 +11,16 @@ use saorsa_pqc::{MlDsa65, MlDsaOperations, MlDsaSecretKey};
 use x0x_symphony_core::sha256_hex;
 use x0x_symphony_tracker_x0x_crdt::v2::{
     events::{
-        approval_key, consume_key, event_key, roster_key, ApprovalPayloadV2, GenesisPolicy,
-        APPROVAL_CONTEXT_V2, CARD_SELF_KEY, CONSUME_CONTEXT_V2, GENESIS_CONTEXT_V2, GENESIS_KEY,
-        ROSTER_CONTEXT_V2, TRANSITION_CONTEXT_V2,
+        approval_key, consume_key, event_key, handoff_key, roster_key, ApprovalPayloadV2,
+        GenesisPolicy, APPROVAL_CONTEXT_V2, CARD_SELF_KEY, CONSUME_CONTEXT_V2, GENESIS_CONTEXT_V2,
+        GENESIS_KEY, HANDOFF_CONTEXT_V2, ROSTER_CONTEXT_V2, TRANSITION_CONTEXT_V2,
     },
     fold_v2,
     identity::{assemble_external_dst, derive_agent_id_hex},
     ApprovalEventV2, ApprovalVerdictV2, AuthorStream, BlockReason, ConsumeEventV2, EventEnvelope,
-    FoldInput, FoldLimits, FoldOutput, GenesisManifestV2, IssueStatusV2, ListRefusal,
-    RequeueJustification, RosterEventV2, StoreRecord, TransitionEventV2, TransitionKind, V2_SCHEMA,
+    FoldInput, FoldLimits, FoldOutput, GenesisManifestV2, HandoffEventV2, IssueStatusV2,
+    ListRefusal, RejectionPhase, RequeueJustification, RosterEventV2, StoreRecord,
+    TransitionEventV2, TransitionKind, V2_SCHEMA,
 };
 
 type TestResult<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -2382,5 +2383,606 @@ fn cumulative_roster_union_across_epochs_is_budgeted() -> TestResult {
         matches!(&refused, Err(ListRefusal::BudgetExceeded(r)) if r.contains("cumulative")),
         "cumulative 200+200 union must refuse with the default 256 cap, got {refused:?}"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// F5 (issue #12): WP-B2 bridge fields and handoff bindings
+// ---------------------------------------------------------------------------
+
+/// Sign `payload` and address it by its content; returns `(hash, record)`.
+fn signed_record(
+    author: &Author,
+    context: &str,
+    key: fn(&str, &str) -> String,
+    payload: &[u8],
+) -> TestResult<(String, StoreRecord)> {
+    let hash = sha256_hex(payload);
+    let envelope = author.sign_envelope(context, payload)?;
+    let record = envelope_record(&key("i1", &hash), &envelope)?;
+    Ok((hash, record))
+}
+
+/// Change the signed payload but keep the old signature. The record moves to
+/// the address of the new content, so that only the signature can catch it.
+fn tampered_after_signing(
+    record: &StoreRecord,
+    key: fn(&str, &str) -> String,
+    payload: &[u8],
+) -> TestResult<StoreRecord> {
+    let mut envelope = EventEnvelope::decode(&record.value).map_err(err)?;
+    envelope.payload_b64 = BASE64.encode(payload);
+    envelope_record(&key("i1", &sha256_hex(payload)), &envelope)
+}
+
+/// The approver's first approval of i1.
+fn approval_event(scenario: &WpbScenario) -> ApprovalEventV2 {
+    ApprovalEventV2 {
+        schema: V2_SCHEMA,
+        kind: "dispatch_approval".to_owned(),
+        list_uuid: scenario.fixture.list_uuid.clone(),
+        genesis_manifest_hash: scenario.fixture.genesis_hash.clone(),
+        roster_epoch: 0,
+        issue_id: "i1".to_owned(),
+        open_event_hash: scenario.open_hash.clone(),
+        actor: scenario.approver.id.clone(),
+        lamport: 3,
+        author_seq: 1,
+        prev_own_event_hash: scenario.fixture.genesis_hash.clone(),
+        verdict: ApprovalVerdictV2::Approve,
+        entropy: "entropy".to_owned(),
+        approved_at: 100,
+        v1_record_json: String::new(),
+    }
+}
+
+fn sign_approval(
+    scenario: &WpbScenario,
+    event: &ApprovalEventV2,
+) -> TestResult<(String, StoreRecord)> {
+    let payload = event.to_signed_bytes().map_err(err)?;
+    signed_record(
+        &scenario.approver,
+        APPROVAL_CONTEXT_V2,
+        approval_key,
+        &payload,
+    )
+}
+
+/// The worker's fenced consume of `approval_event_hash`.
+fn consume_event(scenario: &WpbScenario, approval_event_hash: &str) -> ConsumeEventV2 {
+    ConsumeEventV2 {
+        schema: V2_SCHEMA,
+        kind: "consume".to_owned(),
+        list_uuid: scenario.fixture.list_uuid.clone(),
+        genesis_manifest_hash: scenario.fixture.genesis_hash.clone(),
+        roster_epoch: 0,
+        issue_id: "i1".to_owned(),
+        actor: scenario.worker.id.clone(),
+        lamport: 4,
+        author_seq: scenario.worker_chain.0 + 1,
+        prev_own_event_hash: scenario.worker_chain.1.clone(),
+        approval_event_hash: approval_event_hash.to_owned(),
+        approval_payload_sha256: approval_event_hash.to_owned(),
+        approver: scenario.approver.id.clone(),
+        claim_nonce: scenario.claim_nonce.clone(),
+        claimed_event_hash: scenario.claim_hash.clone(),
+        entropy: "entropy".to_owned(),
+        v1_record_json: String::new(),
+    }
+}
+
+fn sign_consume(
+    scenario: &WpbScenario,
+    event: &ConsumeEventV2,
+) -> TestResult<(String, StoreRecord)> {
+    let payload = event.to_signed_bytes().map_err(err)?;
+    signed_record(&scenario.worker, CONSUME_CONTEXT_V2, consume_key, &payload)
+}
+
+/// The carrier is opaque: whatever a validly signed one says, the whole fold
+/// output stays the same, apart from the carrier and the content addresses.
+#[test]
+fn v1_carrier_content_never_changes_the_fold() -> TestResult {
+    let scenario = wpb_scenario("list-f5-carrier")?;
+    let mut reference: Option<serde_json::Value> = None;
+    for carrier in [
+        "",
+        "{}",
+        "not json",
+        r#"{"issue_id":"i2","verdict":"deny","approved_at":"1970-01-01T00:00:00Z"}"#,
+    ] {
+        let (ap_hash, r_ap) = sign_approval(
+            &scenario,
+            &ApprovalEventV2 {
+                v1_record_json: carrier.to_owned(),
+                ..approval_event(&scenario)
+            },
+        )?;
+        let (cs_hash, r_cs) = sign_consume(
+            &scenario,
+            &ConsumeEventV2 {
+                v1_record_json: carrier.to_owned(),
+                ..consume_event(&scenario, &ap_hash)
+            },
+        )?;
+        let mut out = fold_wpb(&scenario, vec![r_ap], vec![r_cs])?;
+
+        let approval = out
+            .approvals
+            .get_mut(&ap_hash)
+            .ok_or_else(|| err(format!("approval with carrier {carrier:?} not admitted")))?;
+        assert_eq!(
+            std::mem::take(&mut approval.approval.v1_record_json),
+            carrier
+        );
+        let consume = out
+            .effective_consumes
+            .get_mut(&ap_hash)
+            .ok_or_else(|| err(format!("consume with carrier {carrier:?} not effective")))?;
+        assert_eq!(std::mem::take(&mut consume.consume.v1_record_json), carrier);
+
+        let rest: serde_json::Value = serde_json::from_str(
+            &serde_json::to_string(&out)?
+                .replace(&ap_hash, "approval-hash")
+                .replace(&cs_hash, "consume-hash"),
+        )?;
+        assert_eq!(
+            &rest,
+            reference.get_or_insert_with(|| rest.clone()),
+            "carrier {carrier:?} changed the fold"
+        );
+    }
+    Ok(())
+}
+
+/// Opaque is not unprotected: a carrier changed after signing makes its
+/// record inadmissible, for the approval and for the consume.
+#[test]
+fn v1_carrier_changed_after_signing_is_rejected() -> TestResult {
+    let scenario = wpb_scenario("list-f5-tamper")?;
+    let approval = approval_event(&scenario);
+    let (ap_hash, r_ap) = sign_approval(&scenario, &approval)?;
+    let consume = consume_event(&scenario, &ap_hash);
+    let (_, r_cs) = sign_consume(&scenario, &consume)?;
+
+    let carrier = r#"{"verdict":"approve"}"#.to_owned();
+    let bad_approval = ApprovalEventV2 {
+        v1_record_json: carrier.clone(),
+        ..approval
+    };
+    let bad_ap = tampered_after_signing(
+        &r_ap,
+        approval_key,
+        &bad_approval.to_signed_bytes().map_err(err)?,
+    )?;
+    let out = fold_wpb(&scenario, vec![bad_ap], vec![])?;
+    assert!(out.approvals.is_empty());
+    assert_some_reason_contains(&out, "signature check failed")?;
+
+    let bad_consume = ConsumeEventV2 {
+        v1_record_json: carrier,
+        ..consume
+    };
+    let bad_cs = tampered_after_signing(
+        &r_cs,
+        consume_key,
+        &bad_consume.to_signed_bytes().map_err(err)?,
+    )?;
+    let out = fold_wpb(&scenario, vec![r_ap], vec![bad_cs])?;
+    assert!(out.effective_consumes.is_empty());
+    assert_eq!(out.unconsumed_approvals("i1").len(), 1);
+    assert_some_reason_contains(&out, "signature check failed")?;
+    Ok(())
+}
+
+/// Two approvals that differ in one field only. At one chain position they
+/// are a fork, and neither counts. One after the other, both count, and only
+/// the verdict decides. No input order changes the result.
+#[test]
+fn approval_variants_resolve_the_same_in_every_order() -> TestResult {
+    let scenario = wpb_scenario("list-f5-variants")?;
+    let first = approval_event(&scenario);
+    let (first_hash, r_first) = sign_approval(&scenario, &first)?;
+
+    // (changed field, variant, usable approvals when both count)
+    let variants = [
+        (
+            "verdict",
+            ApprovalEventV2 {
+                verdict: ApprovalVerdictV2::Deny,
+                ..first.clone()
+            },
+            0,
+        ),
+        (
+            "entropy",
+            ApprovalEventV2 {
+                entropy: "other entropy".to_owned(),
+                ..first.clone()
+            },
+            2,
+        ),
+        (
+            "v1_record_json",
+            ApprovalEventV2 {
+                v1_record_json: r#"{"verdict":"deny"}"#.to_owned(),
+                ..first.clone()
+            },
+            2,
+        ),
+    ];
+    for (field, variant, usable) in variants {
+        let next_in_chain = ApprovalEventV2 {
+            lamport: 4,
+            author_seq: 2,
+            prev_own_event_hash: first_hash.clone(),
+            ..variant.clone()
+        };
+        // (case, second approval, forks, admitted, usable)
+        for (case, second, forks, admitted, usable) in [
+            ("same position", &variant, 1, 0, 0),
+            ("next position", &next_in_chain, 0, 2, usable),
+        ] {
+            let case = format!("{field}, {case}");
+            let (_, r_second) = sign_approval(&scenario, second)?;
+            let base = vec![
+                stream(&scenario.creator, scenario.creator_records.clone()),
+                stream(&scenario.worker, scenario.worker_records.clone()),
+                stream(&scenario.approver, vec![r_first.clone(), r_second]),
+            ];
+            let reference = fold(&scenario.fixture, &scenario.creator, base.clone())
+                .map_err(|e| err(e.to_string()))?;
+            assert_eq!(reference.forks.len(), forks, "{case}: forks");
+            assert_eq!(reference.approvals.len(), admitted, "{case}: admitted");
+            assert_eq!(
+                reference.unconsumed_approvals("i1").len(),
+                usable,
+                "{case}: usable"
+            );
+
+            for seed in 0..10u64 {
+                let mut streams = base.clone();
+                lcg_shuffle(&mut streams, seed);
+                for s in &mut streams {
+                    lcg_shuffle(&mut s.records, seed.wrapping_add(7));
+                }
+                let shuffled = fold(&scenario.fixture, &scenario.creator, streams)
+                    .map_err(|e| err(e.to_string()))?;
+                assert_eq!(shuffled, reference, "{case}: shuffle seed {seed}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every binding of an `ho-*` record, wrong one at a time: the handoff is not
+/// recorded, the claim stays, and the one rejection names the reason.
+#[test]
+#[allow(clippy::too_many_lines)] // One table; each row is one binding.
+fn handoff_bindings_each_violated() -> TestResult {
+    use RejectionPhase::{Admission, StateMachine};
+
+    let scenario = wpb_scenario("list-f5-handoff")?;
+    let (worker, approver) = (&scenario.worker, &scenario.approver);
+    let outsider = Author::generate()?;
+    let sign = |author: &Author, event: &HandoffEventV2| -> TestResult<StoreRecord> {
+        let payload = event.to_signed_bytes().map_err(err)?;
+        Ok(signed_record(author, HANDOFF_CONTEXT_V2, handoff_key, &payload)?.1)
+    };
+    let fold_with = |store: &Author, record: StoreRecord| -> TestResult<FoldOutput> {
+        let mut streams = vec![
+            stream(&scenario.creator, scenario.creator_records.clone()),
+            stream(worker, scenario.worker_records.clone()),
+            stream(approver, vec![]),
+            stream(&outsider, vec![]),
+        ];
+        for s in &mut streams {
+            if s.owner == store.id {
+                s.records.push(record.clone());
+            }
+        }
+        fold(&scenario.fixture, &scenario.creator, streams).map_err(|e| err(e.to_string()))
+    };
+
+    let good = HandoffEventV2 {
+        schema: V2_SCHEMA,
+        kind: "handoff".to_owned(),
+        list_uuid: scenario.fixture.list_uuid.clone(),
+        genesis_manifest_hash: scenario.fixture.genesis_hash.clone(),
+        roster_epoch: 0,
+        issue_id: "i1".to_owned(),
+        actor: worker.id.clone(),
+        lamport: 3,
+        author_seq: scenario.worker_chain.0 + 1,
+        prev_own_event_hash: scenario.worker_chain.1.clone(),
+        claim_nonce: scenario.claim_nonce.clone(),
+        claimed_event_hash: scenario.claim_hash.clone(),
+        summary: "done".to_owned(),
+        files_changed: vec![],
+        validation: vec![],
+        follow_up: vec![],
+        proofs_dir: None,
+    };
+    let good_record = sign(worker, &good)?;
+
+    // Control: with nothing wrong the handoff is recorded, so each row below
+    // fails for its own binding alone.
+    let out = fold_with(worker, good_record.clone())?;
+    assert_eq!(out.handoffs["i1"].len(), 1);
+    assert!(out.rejections.is_empty(), "{:?}", out.rejections);
+
+    // The first event of another author's chain, otherwise as `good`.
+    let first_of = |author: &Author| HandoffEventV2 {
+        actor: author.id.clone(),
+        author_seq: 1,
+        prev_own_event_hash: scenario.fixture.genesis_hash.clone(),
+        ..good.clone()
+    };
+
+    let mut wrong_context = EventEnvelope::decode(&good_record.value).map_err(err)?;
+    wrong_context.context = TRANSITION_CONTEXT_V2.to_owned();
+    let other_context_signature = EventEnvelope {
+        context: HANDOFF_CONTEXT_V2.to_owned(),
+        ..worker.sign_envelope(TRANSITION_CONTEXT_V2, &good.to_signed_bytes().map_err(err)?)?
+    };
+    let mut wrong_signer = EventEnvelope::decode(&good_record.value).map_err(err)?;
+    wrong_signer.signer_agent_id.clone_from(&approver.id);
+    let changed_summary = HandoffEventV2 {
+        summary: "something else".to_owned(),
+        ..good.clone()
+    };
+
+    // (binding, store, record, phase that rejects it, reason)
+    let rows = vec![
+        (
+            "envelope context",
+            worker,
+            envelope_record(&good_record.key, &wrong_context)?,
+            Admission,
+            "context mismatch",
+        ),
+        (
+            "signed context",
+            worker,
+            envelope_record(&good_record.key, &other_context_signature)?,
+            Admission,
+            "signature check failed",
+        ),
+        (
+            "signed content",
+            worker,
+            tampered_after_signing(
+                &good_record,
+                handoff_key,
+                &changed_summary.to_signed_bytes().map_err(err)?,
+            )?,
+            Admission,
+            "signature check failed",
+        ),
+        (
+            "envelope signer",
+            worker,
+            envelope_record(&good_record.key, &wrong_signer)?,
+            Admission,
+            "signer binding failed",
+        ),
+        (
+            "store owner",
+            approver,
+            good_record.clone(),
+            Admission,
+            "envelope signer",
+        ),
+        (
+            "content address",
+            worker,
+            StoreRecord {
+                key: handoff_key("i1", &"0".repeat(64)),
+                ..good_record.clone()
+            },
+            Admission,
+            "content address",
+        ),
+        (
+            "schema",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    schema: V2_SCHEMA + 1,
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "event schema",
+        ),
+        (
+            "kind",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    kind: "consume".to_owned(),
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "!= handoff",
+        ),
+        (
+            "list_uuid",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    list_uuid: "another-list".to_owned(),
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "event names list",
+        ),
+        (
+            "genesis_manifest_hash",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    genesis_manifest_hash: "0".repeat(64),
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "genesis binding",
+        ),
+        (
+            "roster_epoch",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    roster_epoch: 1,
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "unknown roster epoch",
+        ),
+        (
+            "roster membership",
+            &outsider,
+            sign(&outsider, &first_of(&outsider))?,
+            Admission,
+            "is not a roster member",
+        ),
+        (
+            "actor",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    actor: approver.id.clone(),
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "is not the store owner",
+        ),
+        (
+            "author_seq",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    author_seq: good.author_seq + 1,
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "author chain gap",
+        ),
+        (
+            "prev_own_event_hash",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    prev_own_event_hash: "0".repeat(64),
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "author chain link break",
+        ),
+        (
+            "lamport",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    lamport: 1_000,
+                    ..good.clone()
+                },
+            )?,
+            Admission,
+            "exceeds admitted maximum",
+        ),
+        (
+            "issue_id",
+            worker,
+            {
+                let event = HandoffEventV2 {
+                    issue_id: "i2".to_owned(),
+                    ..good.clone()
+                };
+                let payload = event.to_signed_bytes().map_err(err)?;
+                let envelope = worker.sign_envelope(HANDOFF_CONTEXT_V2, &payload)?;
+                envelope_record(&handoff_key("i2", &sha256_hex(&payload)), &envelope)?
+            },
+            StateMachine,
+            "issue that does not exist",
+        ),
+        (
+            "claimant",
+            approver,
+            sign(approver, &first_of(approver))?,
+            StateMachine,
+            "is not the claimant",
+        ),
+        (
+            "claim_nonce",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    claim_nonce: "another-nonce".to_owned(),
+                    ..good.clone()
+                },
+            )?,
+            StateMachine,
+            "claim nonce does not match",
+        ),
+        (
+            "claimed_event_hash",
+            worker,
+            sign(
+                worker,
+                &HandoffEventV2 {
+                    claimed_event_hash: "0".repeat(64),
+                    ..good.clone()
+                },
+            )?,
+            StateMachine,
+            "claimed event hash does not match",
+        ),
+    ];
+    for (binding, store, record, phase, reason) in rows {
+        let key = record.key.clone();
+        let out = fold_with(store, record)?;
+        assert!(out.handoffs.is_empty(), "{binding}: handoff was recorded");
+        assert!(
+            matches!(status_of(&out, "i1")?, IssueStatusV2::Claimed { claimant, .. }
+                if *claimant == worker.id),
+            "{binding}: the claim changed"
+        );
+        let [rejection] = out.rejections.as_slice() else {
+            return Err(err(format!(
+                "{binding}: expected one rejection, got {:?}",
+                out.rejections
+            )));
+        };
+        assert_eq!(
+            (&rejection.author, &rejection.key, rejection.phase),
+            (&store.id, &key, phase),
+            "{binding}: {}",
+            rejection.reason
+        );
+        assert!(
+            rejection.reason.contains(reason),
+            "{binding}: expected {reason:?}, got {:?}",
+            rejection.reason
+        );
+    }
     Ok(())
 }
