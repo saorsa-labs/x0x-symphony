@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use reqwest::StatusCode;
 use saorsa_pqc::{MlDsa65, MlDsaOperations, MlDsaSecretKey};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use x0x_symphony_core::sha256_hex;
 use x0x_symphony_signing::{AgentInfo, SignResponse, SigningClient, SigningError, VerifyOutcome};
 use x0x_symphony_tracker_x0x_crdt::v2::events::GenesisPolicy;
@@ -20,13 +20,15 @@ use x0x_symphony_tracker_x0x_crdt::{
     client::{ClientError, KvKeyEntry, KvValue, StoreCreateOutcome, StoreDetailEntry},
     v2::{
         events::{
-            approval_key, event_key, event_store_topic, APPROVAL_CONTEXT_V2, CARD_SELF_KEY,
-            GENESIS_CONTEXT_V2, GENESIS_KEY, TRANSITION_CONTEXT_V2,
+            approval_key, event_key, event_store_topic, APPROVAL_CONTEXT_V2, APPROVAL_KEY_PREFIX,
+            CARD_SELF_KEY, CONSUME_KEY_PREFIX, EVENT_KEY_PREFIX, GENESIS_CONTEXT_V2, GENESIS_KEY,
+            HANDOFF_KEY_PREFIX, TRANSITION_CONTEXT_V2,
         },
         fold_v2,
         gate::build_claim_transition,
         identity::{assemble_external_dst, derive_agent_id_hex},
-        ApprovalEventV2, ApprovalVerdictV2, EventEnvelope, GenesisManifestV2, StorePolicyMode,
+        ApprovalEventV2, ApprovalVerdictV2, ConsumeEventV2, EventEnvelope, FoldOutput,
+        GenesisManifestV2, HandoffEventV2, IssueStatusV2, OwnEventStore, StorePolicyMode,
         TransitionEventV2, TransitionKind, V2ApprovalGate, V2GateConfig, V2GateDecision,
         V2StoreApi, V2StoreManager, V2_SCHEMA,
     },
@@ -121,6 +123,17 @@ impl SigningClient for LocalSigner {
 // In-memory daemon double
 // ---------------------------------------------------------------------------
 
+/// Where the process dies while it appends one signed record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CrashPoint {
+    /// Signed, but nothing reached the store.
+    Unwritten,
+    /// Only the first half of the envelope bytes reached the store.
+    Torn,
+    /// The whole record is durable, but the process never learnt so.
+    Durable,
+}
+
 #[derive(Default)]
 struct MockDaemon {
     kv: Mutex<BTreeMap<(String, String), Vec<u8>>>,
@@ -133,9 +146,23 @@ struct MockDaemon {
     /// Records that become visible only after the first consume (`cs-*`)
     /// write — simulates a partition healing right as we consume.
     staged: Mutex<Vec<(String, String, Vec<u8>)>>,
+    /// The next PUT stops here: it leaves what the crash point says and
+    /// never returns, so its caller can only be dropped.
+    crash_next_put: Mutex<Option<CrashPoint>>,
+    crashed: Notify,
 }
 
 impl MockDaemon {
+    /// A new double that has the persisted state of this one, and no more.
+    async fn restarted(&self) -> Self {
+        Self {
+            kv: Mutex::new(self.kv.lock().await.clone()),
+            anchors: Mutex::new(self.anchors.lock().await.clone()),
+            local_agent: Mutex::new(self.local_agent.lock().await.clone()),
+            ..Self::default()
+        }
+    }
+
     async fn set_local_agent(&self, agent: &str) {
         *self.local_agent.lock().await = Some(agent.to_owned());
     }
@@ -266,6 +293,18 @@ impl V2StoreApi for MockDaemon {
         value: &[u8],
         _content_type: &str,
     ) -> std::result::Result<(), ClientError> {
+        if let Some(point) = self.crash_next_put.lock().await.take() {
+            match point {
+                CrashPoint::Unwritten => {}
+                CrashPoint::Torn => {
+                    self.seed(topic, key, value[..value.len() / 2].to_vec())
+                        .await;
+                }
+                CrashPoint::Durable => self.seed(topic, key, value.to_vec()).await,
+            }
+            self.crashed.notify_one();
+            return std::future::pending().await;
+        }
         {
             let mut kv = self.kv.lock().await;
             let entry = (topic.to_owned(), key.to_owned());
@@ -294,9 +333,19 @@ impl V2StoreApi for MockDaemon {
 // Scenario setup
 // ---------------------------------------------------------------------------
 
+/// The four record types that share one author chain.
+#[derive(Clone, Copy, Debug)]
+enum OwnRecord {
+    Transition,
+    Approval,
+    Consume,
+    Handoff,
+}
+
 struct GateWorld {
     daemon: Arc<MockDaemon>,
     manager: V2StoreManager,
+    me: Arc<Author>,
     creator: Author,
     approver: Author,
     list_uuid: String,
@@ -378,18 +427,10 @@ impl GateWorld {
             .seed(&approver_topic, CARD_SELF_KEY, approver.pk.clone())
             .await;
 
-        let signer: Arc<dyn SigningClient> = Arc::new(LocalSigner {
-            author: Arc::clone(&me),
-        });
-        let manager = V2StoreManager::new(
-            Arc::clone(&daemon) as Arc<dyn V2StoreApi>,
-            signer,
-            StorePolicyMode::AppendOnly,
-        );
-
         Ok(Self {
+            manager: Self::manager_over(&daemon, &me),
             daemon,
-            manager,
+            me,
             creator,
             approver,
             list_uuid: list_uuid.to_owned(),
@@ -399,6 +440,176 @@ impl GateWorld {
             approver_seq: 0,
             approver_prev: genesis_hash,
         })
+    }
+
+    fn manager_over(daemon: &Arc<MockDaemon>, me: &Arc<Author>) -> V2StoreManager {
+        V2StoreManager::new(
+            Arc::clone(daemon) as Arc<dyn V2StoreApi>,
+            Arc::new(LocalSigner {
+                author: Arc::clone(me),
+            }),
+            StorePolicyMode::AppendOnly,
+        )
+    }
+
+    /// Start again from the persisted bytes: new daemon double, new manager,
+    /// own store bound again.
+    async fn restart(&mut self) -> TestResult<OwnEventStore> {
+        self.daemon = Arc::new(self.daemon.restarted().await);
+        self.manager = Self::manager_over(&self.daemon, &self.me);
+        Ok(self.manager.ensure_own_store(&self.list_uuid).await?)
+    }
+
+    async fn fold(&self) -> TestResult<FoldOutput> {
+        let input = self
+            .manager
+            .read_fold_input(&self.list_uuid, &self.creator.id)
+            .await?;
+        fold_v2(&input).map_err(|e| err(e.to_string()))
+    }
+
+    /// Append one `record` at the chain link that the persisted state gives.
+    /// `tag` makes the record different from any other of its type.
+    async fn append_at_recovered_link(
+        &self,
+        own: &OwnEventStore,
+        record: OwnRecord,
+        approval_event_hash: &str,
+        tag: &str,
+    ) -> TestResult<String> {
+        let out = self.fold().await?;
+        let IssueStatusV2::Claimed {
+            claim_nonce,
+            claim_event_hash,
+            ..
+        } = out.issues[&self.issue_id].status.clone()
+        else {
+            return Err(err("the own claim is gone"));
+        };
+        let (author_seq, prev_own_event_hash) = out.next_chain_link(&own.agent_id);
+        let roster_epoch = 0;
+        let list_uuid = self.list_uuid.clone();
+        let genesis_manifest_hash = self.genesis_hash.clone();
+        let issue_id = self.issue_id.clone();
+        let actor = own.agent_id.clone();
+        let lamport = out.max_admitted_lamport + 1;
+        let hash = match record {
+            OwnRecord::Transition => {
+                let event = TransitionEventV2 {
+                    schema: V2_SCHEMA,
+                    list_uuid,
+                    genesis_manifest_hash,
+                    roster_epoch,
+                    issue_id: format!("issue-{tag}"),
+                    actor,
+                    lamport,
+                    author_seq,
+                    prev_own_event_hash,
+                    kind: TransitionKind::open(tag, tag),
+                };
+                self.manager.append_transition(own, &event).await?
+            }
+            OwnRecord::Approval => {
+                let event = ApprovalEventV2 {
+                    schema: V2_SCHEMA,
+                    kind: "dispatch_approval".to_owned(),
+                    list_uuid,
+                    genesis_manifest_hash,
+                    roster_epoch,
+                    issue_id,
+                    open_event_hash: self.open_hash.clone(),
+                    actor,
+                    lamport,
+                    author_seq,
+                    prev_own_event_hash,
+                    verdict: ApprovalVerdictV2::Approve,
+                    entropy: tag.to_owned(),
+                    approved_at: 1_000,
+                    v1_record_json: String::new(),
+                };
+                self.manager.append_approval(own, &event).await?
+            }
+            OwnRecord::Consume => {
+                let event = ConsumeEventV2 {
+                    schema: V2_SCHEMA,
+                    kind: "consume".to_owned(),
+                    list_uuid,
+                    genesis_manifest_hash,
+                    roster_epoch,
+                    issue_id,
+                    actor,
+                    lamport,
+                    author_seq,
+                    prev_own_event_hash,
+                    approval_event_hash: approval_event_hash.to_owned(),
+                    approval_payload_sha256: approval_event_hash.to_owned(),
+                    approver: self.approver.id.clone(),
+                    claim_nonce,
+                    claimed_event_hash: claim_event_hash,
+                    entropy: tag.to_owned(),
+                    v1_record_json: String::new(),
+                };
+                self.manager.append_consume(own, &event).await?
+            }
+            OwnRecord::Handoff => {
+                let event = HandoffEventV2 {
+                    schema: V2_SCHEMA,
+                    kind: "handoff".to_owned(),
+                    list_uuid,
+                    genesis_manifest_hash,
+                    roster_epoch,
+                    issue_id,
+                    actor,
+                    lamport,
+                    author_seq,
+                    prev_own_event_hash,
+                    claim_nonce,
+                    claimed_event_hash: claim_event_hash,
+                    summary: tag.to_owned(),
+                    files_changed: vec![],
+                    validation: vec![],
+                    follow_up: vec![],
+                    proofs_dir: None,
+                };
+                self.manager.append_handoff(own, &event).await?
+            }
+        };
+        Ok(hash)
+    }
+
+    /// Every `author_seq` in the own store, sorted, from the raw payloads and
+    /// without the fold. A torn record has none.
+    async fn persisted_author_seqs(&self, own: &OwnEventStore) -> TestResult<Vec<u64>> {
+        let stream = self
+            .manager
+            .read_author_stream(&own.list_uuid, &own.agent_id)
+            .await?;
+        let mut seqs = Vec::new();
+        for record in stream.records {
+            let chained = [
+                EVENT_KEY_PREFIX,
+                APPROVAL_KEY_PREFIX,
+                CONSUME_KEY_PREFIX,
+                HANDOFF_KEY_PREFIX,
+            ]
+            .iter()
+            .any(|prefix| record.key.starts_with(prefix));
+            if !chained {
+                continue;
+            }
+            let Ok(envelope) = EventEnvelope::decode(&record.value) else {
+                continue;
+            };
+            let payload: serde_json::Value =
+                serde_json::from_slice(&envelope.payload_bytes().map_err(err)?)?;
+            seqs.push(
+                payload["author_seq"]
+                    .as_u64()
+                    .ok_or_else(|| err(format!("{} has no author_seq", record.key)))?,
+            );
+        }
+        seqs.sort_unstable();
+        Ok(seqs)
     }
 
     fn approval_event(&mut self, verdict: ApprovalVerdictV2, approved_at: u64) -> ApprovalEventV2 {
@@ -737,5 +948,76 @@ async fn denial_blocks_and_non_winner_cannot_consume() -> TestResult {
         .evaluate_and_consume(&own2, &world2.creator.id, &world2.issue_id, 1_100, "seed-1")
         .await?;
     assert_eq!(decision2, V2GateDecision::NotClaimWinner);
+    Ok(())
+}
+
+/// F2 (issue #12), the deterministic twin of the live SIGKILL test: the
+/// process dies while it appends, everything in memory is lost, and the next
+/// chain link must come from the persisted store alone. For each record type
+/// and each crash window, no `author_seq` may be in the store twice.
+///
+/// Not covered: a write that is still on its way when the new process reads
+/// the store.
+#[tokio::test]
+async fn crash_during_append_never_reuses_a_persisted_author_seq() -> TestResult {
+    for record in [
+        OwnRecord::Transition,
+        OwnRecord::Approval,
+        OwnRecord::Consume,
+        OwnRecord::Handoff,
+    ] {
+        // (crash window, next author_seq after it, unreadable records left)
+        for (point, next_seq, torn_records) in [
+            (CrashPoint::Unwritten, 2, 0),
+            (CrashPoint::Torn, 2, 1),
+            (CrashPoint::Durable, 3, 0),
+        ] {
+            let case = format!("{record:?}, {point:?}");
+            let mut world = GateWorld::new("gate-torn", None).await?;
+            let approval = world
+                .publish_approval(ApprovalVerdictV2::Approve, 1_000)
+                .await?;
+            let own = world.setup_own_claim().await?;
+
+            *world.daemon.crash_next_put.lock().await = Some(point);
+            tokio::select! {
+                done = world.append_at_recovered_link(&own, record, &approval, "crash") => {
+                    return Err(err(format!("{case}: the append outlived the crash: {done:?}")));
+                }
+                () = world.daemon.crashed.notified() => {}
+            }
+
+            let own = world.restart().await?;
+            let (link_seq, _) = world.fold().await?.next_chain_link(&own.agent_id);
+            assert_eq!(link_seq, next_seq, "{case}: recovered author_seq");
+
+            world
+                .append_at_recovered_link(&own, record, &approval, "retry")
+                .await?;
+            let last = world
+                .append_at_recovered_link(&own, record, &approval, "next")
+                .await?;
+
+            let expected: Vec<u64> = (1..=next_seq + 1).collect();
+            assert_eq!(
+                world.persisted_author_seqs(&own).await?,
+                expected,
+                "{case}: persisted author_seqs"
+            );
+            let out = world.fold().await?;
+            assert!(out.forks.is_empty(), "{case}: {:?}", out.forks);
+            assert_eq!(
+                out.rejections.len(),
+                torn_records,
+                "{case}: {:?}",
+                out.rejections
+            );
+            assert_eq!(
+                out.next_chain_link(&own.agent_id),
+                (next_seq + 2, last),
+                "{case}: the chain ends at the last append"
+            );
+        }
+    }
     Ok(())
 }
